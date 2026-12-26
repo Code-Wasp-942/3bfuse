@@ -370,23 +370,11 @@ impl AuthManager {
         }
 
         let Some(username) = self.username() else {
-            anyhow::bail!(
-                "{}",
-                self.i18n.t(
-                    "not logged in; run `3bfuse login` first",
-                    "尚未登录，请先运行 `3bfuse login`"
-                )
-            );
+            anyhow::bail!("{}", self.i18n.auth().not_logged_in);
         };
 
         let Some(password) = load_password(&username)? else {
-            anyhow::bail!(
-                "{}",
-                self.i18n.t(
-                    "no password found in macOS Keychain; run `3bfuse login`",
-                    "macOS 钥匙串中未找到密码，请运行 `3bfuse login`"
-                )
-            );
+            anyhow::bail!("{}", self.i18n.auth().no_keychain_password);
         };
 
         log::info!("Blackboard session expired; re-authenticating via IAAA");
@@ -424,51 +412,17 @@ impl AuthManager {
     }
 
     fn map_iaaa_error(&self, code: Option<String>, msg: Option<String>) -> AuthError {
+        let a = self.i18n.auth();
         let friendly = match code.as_deref() {
-            Some("E21") => self
-                .i18n
-                .t(
-                    "Too many login attempts (IAAA rate limit). Please retry in 30 minutes.",
-                    "登录尝试过于频繁（IAAA 限频），请半小时后再试。",
-                )
-                .to_string(),
-            Some("E01") => self
-                .i18n
-                .t("Invalid username or password.", "学号或密码错误。")
-                .to_string(),
-            Some("E02") => self
-                .i18n
-                .t(
-                    "Account is not activated on IAAA.",
-                    "账号尚未在 IAAA 激活。",
-                )
-                .to_string(),
-            Some("E03") => self
-                .i18n
-                .t(
-                    "Graphical CAPTCHA required; pass --rand-code or retry later.",
-                    "需要图形验证码，请使用 --rand-code 或稍后重试。",
-                )
-                .to_string(),
-            Some("E04") => self
-                .i18n
-                .t(
-                    "SMS verification required; please sign in on the web first.",
-                    "需要短信验证码，请先前往网页完成登录。",
-                )
-                .to_string(),
-            Some("E05") => self
-                .i18n
-                .t(
-                    "OTP token code required or incorrect; pass --otp-code.",
-                    "需要手机令牌验证码或验证码错误，请使用 --otp-code。",
-                )
-                .to_string(),
-            _ => msg.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
-                self.i18n
-                    .t("IAAA login failed.", "IAAA 登录失败。")
-                    .to_string()
-            }),
+            Some("E21") => a.err_e21_rate_limit.to_string(),
+            Some("E01") => a.err_e01_bad_credentials.to_string(),
+            Some("E02") => a.err_e02_inactive.to_string(),
+            Some("E03") => a.err_e03_captcha.to_string(),
+            Some("E04") => a.err_e04_sms.to_string(),
+            Some("E05") => a.err_e05_otp.to_string(),
+            _ => msg
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| a.err_generic.to_string()),
         };
         AuthError {
             code,

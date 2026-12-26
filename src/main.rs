@@ -221,38 +221,28 @@ async fn cmd_login(
 ) -> anyhow::Result<()> {
     paths.ensure_dirs()?;
 
+    let cli = i18n.cli();
     let username = match username_opt {
         Some(u) if !u.trim().is_empty() => u.trim().to_string(),
         _ => {
-            print!(
-                "{}: ",
-                i18n.t("PKU Username (student/staff ID)", "北大学号 / 职工号")
-            );
+            print!("{}: ", cli.prompt_username);
             io::stdout().flush()?;
             let mut input = String::new();
             io::stdin().lock().read_line(&mut input)?;
             input.trim().to_string()
         }
     };
-    anyhow::ensure!(
-        !username.is_empty(),
-        "{}",
-        i18n.t("Username cannot be empty.", "学号不能为空。")
-    );
+    anyhow::ensure!(!username.is_empty(), "{}", cli.err_username_empty);
 
     let password = if password_stdin {
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
         line.trim_end_matches(&['\r', '\n'][..]).to_string()
     } else {
-        let prompt = format!("{}: ", i18n.t("IAAA Password", "IAAA 密码"));
+        let prompt = format!("{}: ", cli.prompt_password);
         rpassword::prompt_password(prompt).context("read password")?
     };
-    anyhow::ensure!(
-        !password.is_empty(),
-        "{}",
-        i18n.t("Password cannot be empty.", "密码不能为空。")
-    );
+    anyhow::ensure!(!password.is_empty(), "{}", cli.err_password_empty);
 
     let auth = Arc::new(AuthManager::new(paths, Some(username.clone()), i18n)?);
 
@@ -260,20 +250,14 @@ async fn cmd_login(
         && !password_stdin
         && let Ok(true) = auth.requires_otp(&username).await
     {
-        print!("{}: ", i18n.t("OTP Code", "手机令牌验证码"));
+        print!("{}: ", cli.prompt_otp);
         io::stdout().flush()?;
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
         otp_code = line.trim().to_string();
     }
 
-    println!(
-        "{}",
-        i18n.t(
-            "Signing in via PKU IAAA...",
-            "正在通过北大统一身份认证登录..."
-        )
-    );
+    println!("{}", cli.signing_in);
     auth.login(&username, &password, &otp_code, &rand_code)
         .await?;
 
@@ -289,7 +273,7 @@ async fn cmd_login(
 
     println!(
         "{}: {} ({})",
-        i18n.t("Logged in as", "登录成功"),
+        cli.logged_in_as,
         if profile.given_name.is_empty() {
             profile.user_name
         } else {
@@ -305,13 +289,7 @@ fn cmd_logout(paths: &AppPaths, cfg: &mut Config, i18n: I18n) -> anyhow::Result<
     auth.clear_session()?;
     cfg.username = None;
     cfg.save(paths)?;
-    println!(
-        "{}",
-        i18n.t(
-            "Logged out and removed saved credentials.",
-            "已退出登录并清除已保存的凭据。"
-        )
-    );
+    println!("{}", i18n.cli().logged_out);
     Ok(())
 }
 
@@ -328,13 +306,7 @@ async fn cmd_mount_daemon(
         .await
         .is_ok()
     {
-        anyhow::bail!(
-            "{}",
-            i18n.t(
-                "3bfuse is already running. Run `3bfuse status` or `3bfuse unmount` first.",
-                "3bfuse 已在运行。请先执行 `3bfuse status` 或 `3bfuse unmount`。"
-            )
-        );
+        anyhow::bail!("{}", i18n.cli().already_running);
     }
 
     let exe = std::env::current_exe().context("locate 3bfuse executable")?;
@@ -374,7 +346,7 @@ async fn cmd_mount_daemon(
         {
             println!(
                 "{} {} (PID {})",
-                i18n.t("Mounted Blackboard at", "已挂载教学网至"),
+                i18n.cli().mounted_at,
                 st.mount_point,
                 st.pid
             );
@@ -384,10 +356,7 @@ async fn cmd_mount_daemon(
 
     anyhow::bail!(
         "{} (PID {pid}, log: {})",
-        i18n.t(
-            "Daemon started but mount did not become ready in time",
-            "后台进程已启动，但挂载未在超时时间内就绪"
-        ),
+        i18n.cli().daemon_timeout,
         paths.daemon_log().display()
     );
 }
@@ -409,13 +378,7 @@ async fn cmd_mount_foreground(
     let profile = match bb.profile().await {
         Ok(p) => p,
         Err(e) => {
-            anyhow::bail!(
-                "{}: {e:#}",
-                i18n.t(
-                    "Authentication failed (run `3bfuse login` first)",
-                    "认证失败（请先运行 `3bfuse login`）"
-                )
-            );
+            anyhow::bail!("{}: {e:#}", i18n.cli().auth_failed);
         }
     };
     log::info!(
@@ -429,16 +392,12 @@ async fn cmd_mount_foreground(
     let vfs = Arc::new(Vfs::new(source, cfg.clone(), i18n));
     let handle = tokio::runtime::Handle::current();
 
-    let session = FuseMount::mount(vfs.clone(), handle, &mount_point, i18n.volume_name())
+    let session = FuseMount::mount(vfs.clone(), handle, &mount_point, i18n.paths().volume_name)
         .with_context(|| format!("mount macFUSE at {}", mount_point.display()))?;
 
     let _ = fs::write(paths.pid_file(), std::process::id().to_string());
 
-    println!(
-        "{} {}",
-        i18n.t("Mounted PKU Blackboard at", "已挂载北大教学网至"),
-        mount_point.display()
-    );
+    println!("{} {}", i18n.cli().mounted_pku_at, mount_point.display());
 
     let shutdown = Arc::new(Notify::new());
     let ipc_task = tokio::spawn(run_ipc_server(
@@ -495,6 +454,7 @@ async fn wait_for_shutdown(shutdown: Arc<Notify>) {
 }
 
 async fn cmd_unmount(paths: &AppPaths, mount_point: &PathBuf, i18n: I18n) -> anyhow::Result<()> {
+    let cli = i18n.cli();
     let ipc_ok = send_ipc(&paths.ipc_socket(), &IpcRequest::Unmount)
         .await
         .is_ok();
@@ -502,11 +462,7 @@ async fn cmd_unmount(paths: &AppPaths, mount_point: &PathBuf, i18n: I18n) -> any
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if !paths.ipc_socket().exists() {
-                println!(
-                    "{} {}",
-                    i18n.t("Unmounted", "已卸载"),
-                    mount_point.display()
-                );
+                println!("{} {}", cli.unmounted, mount_point.display());
                 return Ok(());
             }
         }
@@ -527,60 +483,39 @@ async fn cmd_unmount(paths: &AppPaths, mount_point: &PathBuf, i18n: I18n) -> any
         if let Ok(st) = Command::new(prog).args(*args).arg(mount_point).status()
             && st.success()
         {
-            println!(
-                "{} {}",
-                i18n.t("Unmounted", "已卸载"),
-                mount_point.display()
-            );
+            println!("{} {}", cli.unmounted, mount_point.display());
             return Ok(());
         }
     }
 
-    anyhow::bail!(
-        "{}: {}",
-        i18n.t("Failed to unmount", "卸载失败"),
-        mount_point.display()
-    );
+    anyhow::bail!("{}: {}", cli.unmount_failed, mount_point.display());
 }
 
 async fn cmd_status(paths: &AppPaths, i18n: I18n) -> anyhow::Result<()> {
+    let cli = i18n.cli();
     match send_ipc(&paths.ipc_socket(), &IpcRequest::Status).await {
         Ok(IpcResponse::Status(st)) => {
-            println!(
-                "{}: {}",
-                i18n.t("State", "状态"),
-                i18n.t("mounted", "已挂载")
-            );
-            println!("{}: {}", i18n.t("Mount point", "挂载点"), st.mount_point);
+            println!("{}: {}", cli.state, cli.mounted);
+            println!("{}: {}", cli.mount_point, st.mount_point);
             println!("PID: {}", st.pid);
             if let Some(u) = st.username {
-                println!("{}: {}", i18n.t("Account", "账号"), u);
+                println!("{}: {}", cli.account, u);
             }
             println!(
                 "{}: {} (ascii_paths={})",
-                i18n.t("Locale", "语言"),
-                st.locale,
-                st.ascii_paths
+                cli.locale, st.locale, st.ascii_paths
             );
-            println!(
-                "{}: {}",
-                i18n.t("Loaded inodes", "已加载节点"),
-                st.inode_count
-            );
+            println!("{}: {}", cli.loaded_inodes, st.inode_count);
             println!(
                 "{}: {} {} ({:.2} MiB)",
-                i18n.t("Disk cache", "磁盘缓存"),
+                cli.disk_cache,
                 st.cache.blob_count,
-                i18n.t("files", "个文件"),
+                cli.files_unit,
                 st.cache.blob_bytes as f64 / (1024.0 * 1024.0)
             );
         }
         _ => {
-            println!(
-                "{}: {}",
-                i18n.t("State", "状态"),
-                i18n.t("not mounted", "未挂载")
-            );
+            println!("{}: {}", cli.state, cli.not_mounted);
         }
     }
     Ok(())
@@ -591,6 +526,7 @@ async fn cmd_refresh(
     target_path: Option<String>,
     i18n: I18n,
 ) -> anyhow::Result<()> {
+    let cli = i18n.cli();
     match send_ipc(
         &paths.ipc_socket(),
         &IpcRequest::Refresh { path: target_path },
@@ -600,24 +536,15 @@ async fn cmd_refresh(
         Ok(IpcResponse::Refreshed { invalidated }) => {
             println!(
                 "{} ({} {})",
-                i18n.t("Cache refreshed.", "缓存已刷新。"),
-                invalidated,
-                i18n.t("nodes invalidated", "个节点已失效")
+                cli.cache_refreshed, invalidated, cli.nodes_invalidated
             );
             Ok(())
         }
         Ok(IpcResponse::Error { message }) => anyhow::bail!("{message}"),
         _ => {
-            // Not mounted — still clear SQLite metadata cache directly.
             let cache = CacheStore::open(paths, 0)?;
             cache.invalidate_all_metadata_sync()?;
-            println!(
-                "{}",
-                i18n.t(
-                    "Mount not running; cleared offline SQLite metadata cache.",
-                    "当前未挂载；已清空本地 SQLite 元数据缓存。"
-                )
-            );
+            println!("{}", cli.cleared_offline_cache);
             Ok(())
         }
     }
@@ -629,28 +556,17 @@ fn cmd_cache(
     action: CacheAction,
     i18n: I18n,
 ) -> anyhow::Result<()> {
+    let cli = i18n.cli();
     let cache = CacheStore::open(paths, cfg.max_disk_cache_mb)?;
     match action {
         CacheAction::Show => {
             let st = cache.stats_sync();
-            println!(
-                "{}: {}",
-                i18n.t("Cache directory", "缓存目录"),
-                paths.cache_dir.display()
-            );
-            println!(
-                "{}: {}",
-                i18n.t("Metadata entries", "元数据条目"),
-                st.metadata_entries
-            );
-            println!(
-                "{}: {}",
-                i18n.t("HEAD probe entries", "文件大小缓存条目"),
-                st.head_entries
-            );
+            println!("{}: {}", cli.cache_dir, paths.cache_dir.display());
+            println!("{}: {}", cli.metadata_entries, st.metadata_entries);
+            println!("{}: {}", cli.head_entries, st.head_entries);
             println!(
                 "{}: {} ({:.2} MiB / {} MiB max)",
-                i18n.t("Downloaded files", "已缓存文件"),
+                cli.downloaded_files,
                 st.blob_count,
                 st.blob_bytes as f64 / (1024.0 * 1024.0),
                 cfg.max_disk_cache_mb
@@ -658,7 +574,7 @@ fn cmd_cache(
         }
         CacheAction::Clear => {
             cache.clear_all()?;
-            println!("{}", i18n.t("Cache cleared.", "缓存已清空。"));
+            println!("{}", cli.cache_cleared);
         }
     }
     Ok(())
@@ -670,6 +586,7 @@ fn cmd_config(
     action: ConfigAction,
     i18n: I18n,
 ) -> anyhow::Result<()> {
+    let cli = i18n.cli();
     match action {
         ConfigAction::Show => {
             println!(
@@ -681,47 +598,32 @@ fn cmd_config(
         ConfigAction::SetLang { lang } => {
             cfg.lang = lang;
             cfg.save(paths)?;
-            println!("{}", i18n.t("Updated language.", "已更新语言设置。"));
+            println!("{}", cli.updated_lang);
         }
         ConfigAction::SetAsciiPaths { enabled } => {
             cfg.ascii_paths = enabled;
             cfg.save(paths)?;
-            println!(
-                "{}",
-                i18n.t("Updated ascii_paths.", "已更新 ascii_paths 设置。")
-            );
+            println!("{}", cli.updated_ascii_paths);
         }
         ConfigAction::SetMountPoint { path } => {
             cfg.mount_point = Some(path);
             cfg.save(paths)?;
-            println!(
-                "{}",
-                i18n.t("Updated default mount point.", "已更新默认挂载点。")
-            );
+            println!("{}", cli.updated_mount_point);
         }
         ConfigAction::SetCurrentTtl { seconds } => {
             cfg.current_term_ttl_secs = seconds;
             cfg.save(paths)?;
-            println!(
-                "{}",
-                i18n.t("Updated current_term_ttl_secs.", "已更新当前学期缓存时间。")
-            );
+            println!("{}", cli.updated_current_ttl);
         }
         ConfigAction::SetPastTtl { seconds } => {
             cfg.past_term_ttl_secs = seconds;
             cfg.save(paths)?;
-            println!(
-                "{}",
-                i18n.t("Updated past_term_ttl_secs.", "已更新历史学期缓存时间。")
-            );
+            println!("{}", cli.updated_past_ttl);
         }
         ConfigAction::SetMaxCacheMb { mb } => {
             cfg.max_disk_cache_mb = mb;
             cfg.save(paths)?;
-            println!(
-                "{}",
-                i18n.t("Updated max_disk_cache_mb.", "已更新最大磁盘缓存。")
-            );
+            println!("{}", cli.updated_max_cache_mb);
         }
     }
     Ok(())

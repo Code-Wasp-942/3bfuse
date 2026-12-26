@@ -176,19 +176,12 @@ pub fn install(
         .context("run launchctl bootstrap")?;
 
     if !status.success() {
-        anyhow::bail!(
-            "{} (exit {})",
-            i18n.t(
-                "launchctl bootstrap failed; plist was written at",
-                "launchctl 加载失败，plist 已写入："
-            ),
-            status
-        );
+        anyhow::bail!("{} (exit {})", i18n.agent().launchctl_failed, status);
     }
 
     println!(
         "{}: {}",
-        i18n.t("Installed LaunchAgent", "已安装 LaunchAgent"),
+        i18n.agent().installed_launch_agent,
         plist.display()
     );
     Ok(())
@@ -220,11 +213,7 @@ pub fn install(
         .context("run systemctl --user enable --now")?;
     anyhow::ensure!(status.success(), "systemctl enable failed (exit {status})");
 
-    println!(
-        "{}: {}",
-        i18n.t("Installed systemd user service", "已安装 systemd 用户服务"),
-        unit.display()
-    );
+    println!("{}: {}", i18n.agent().installed_systemd, unit.display());
     Ok(())
 }
 
@@ -252,16 +241,9 @@ pub fn uninstall(i18n: I18n) -> anyhow::Result<()> {
     if plist.exists() {
         fs::remove_file(&plist)
             .with_context(|| format!("remove LaunchAgent plist {}", plist.display()))?;
-        println!(
-            "{}: {}",
-            i18n.t("Removed LaunchAgent", "已移除 LaunchAgent"),
-            plist.display()
-        );
+        println!("{}: {}", i18n.agent().removed_launch_agent, plist.display());
     } else {
-        println!(
-            "{}",
-            i18n.t("LaunchAgent is not installed.", "LaunchAgent 尚未安装。")
-        );
+        println!("{}", i18n.agent().launch_agent_not_installed);
     }
     Ok(())
 }
@@ -277,19 +259,9 @@ pub fn uninstall(i18n: I18n) -> anyhow::Result<()> {
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output();
-        println!(
-            "{}: {}",
-            i18n.t("Removed systemd user service", "已移除 systemd 用户服务"),
-            unit.display()
-        );
+        println!("{}: {}", i18n.agent().removed_systemd, unit.display());
     } else {
-        println!(
-            "{}",
-            i18n.t(
-                "systemd user service is not installed.",
-                "systemd 用户服务尚未安装。"
-            )
-        );
+        println!("{}", i18n.agent().systemd_not_installed);
     }
     Ok(())
 }
@@ -303,10 +275,7 @@ pub fn uninstall(_i18n: I18n) -> anyhow::Result<()> {
 pub fn status(i18n: I18n) -> anyhow::Result<()> {
     let plist = plist_path()?;
     if !plist.exists() {
-        println!(
-            "{}",
-            i18n.t("LaunchAgent: not installed", "LaunchAgent：未安装")
-        );
+        println!("{}", i18n.agent().launch_agent_status_not_installed);
         return Ok(());
     }
     let uid = unsafe { libc::geteuid() };
@@ -317,19 +286,13 @@ pub fn status(i18n: I18n) -> anyhow::Result<()> {
     if out.status.success() {
         println!(
             "{} ({})",
-            i18n.t(
-                "LaunchAgent: installed & loaded",
-                "LaunchAgent：已安装并加载"
-            ),
+            i18n.agent().launch_agent_status_loaded,
             plist.display()
         );
     } else {
         println!(
             "{} ({})",
-            i18n.t(
-                "LaunchAgent: installed (not loaded)",
-                "LaunchAgent：已安装（未加载）"
-            ),
+            i18n.agent().launch_agent_status_not_loaded,
             plist.display()
         );
     }
@@ -340,13 +303,7 @@ pub fn status(i18n: I18n) -> anyhow::Result<()> {
 pub fn status(i18n: I18n) -> anyhow::Result<()> {
     let unit = systemd_unit_path()?;
     if !unit.exists() {
-        println!(
-            "{}",
-            i18n.t(
-                "systemd user service: not installed",
-                "systemd 用户服务：未安装"
-            )
-        );
+        println!("{}", i18n.agent().systemd_status_not_installed);
         return Ok(());
     }
     let out = Command::new("systemctl")
@@ -355,7 +312,7 @@ pub fn status(i18n: I18n) -> anyhow::Result<()> {
     let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
     println!(
         "{}: {} ({})",
-        i18n.t("systemd user service", "systemd 用户服务"),
+        i18n.agent().systemd_service_label,
         if state.is_empty() { "inactive" } else { &state },
         unit.display()
     );

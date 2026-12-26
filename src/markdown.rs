@@ -273,22 +273,23 @@ fn normalize_blank_lines(s: &str) -> String {
 }
 
 pub fn render_content_readme(item: &CourseContent, i18n: I18n) -> String {
+    let md = i18n.md();
     let mut out = format!("# {}\n\n", item.title.trim());
 
     if let Some(url) = &item.external_url {
-        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_link(), url));
+        out.push_str(&format!("- **{}**: {}\n", md.link, url));
     }
     if let Some(due) = item.due_date {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_due_date(),
+            md.due_date,
             format_local_time(due)
         ));
     }
     if let Some(pts) = item.possible_points {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_possible_points(),
+            md.possible_points,
             format_number(pts)
         ));
     }
@@ -315,6 +316,7 @@ pub fn render_assignment_info(
     grade: Option<&GradeItem>,
     i18n: I18n,
 ) -> String {
+    let md = i18n.md();
     let mut out = format!("# {}\n\n", item.title.trim());
 
     if let Some(due) = item
@@ -323,7 +325,7 @@ pub fn render_assignment_info(
     {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_due_date(),
+            md.due_date,
             format_local_time(due)
         ));
     }
@@ -333,26 +335,26 @@ pub fn render_assignment_info(
     {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_possible_points(),
+            md.possible_points,
             format_number(pts)
         ));
     }
     if let Some(limit) = item.attempt_limit {
         let limit_str = if limit == 0 {
-            i18n.lbl_unlimited().to_string()
+            md.unlimited.to_string()
         } else {
             limit.to_string()
         };
-        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_attempts(), limit_str));
+        out.push_str(&format!("- **{}**: {}\n", md.attempts, limit_str));
     }
     if let Some(g) = grade {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_status(),
+            md.status,
             format_grade_status(g, i18n)
         ));
         if let Some(score_str) = format_grade_score(g) {
-            out.push_str(&format!("- **{}**: {}\n", i18n.lbl_score(), score_str));
+            out.push_str(&format!("- **{}**: {}\n", md.score, score_str));
         }
     }
 
@@ -360,7 +362,7 @@ pub fn render_assignment_info(
     let desc = html_to_markdown(&item.description);
     let text = if !body.is_empty() { body } else { desc };
     if !text.is_empty() {
-        out.push_str(&format!("\n## {}\n\n", i18n.lbl_description()));
+        out.push_str(&format!("\n## {}\n\n", md.description));
         out.push_str(&text);
     }
 
@@ -368,39 +370,37 @@ pub fn render_assignment_info(
 }
 
 pub fn render_attempt_feedback(attempt: &AssignmentAttempt, i18n: I18n) -> String {
+    let md = i18n.md();
     let mut out = format!("# {}\n\n", attempt.label);
     if let Some(dt) = attempt.submitted_at {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_submitted_at(),
+            md.submitted_at,
             format_local_time(dt)
         ));
     }
     if let Some(status) = &attempt.status {
-        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_status(), status));
+        out.push_str(&format!("- **{}**: {}\n", md.status, status));
     }
     if let Some(score) = attempt.score {
-        out.push_str(&format!(
-            "- **{}**: {}\n",
-            i18n.lbl_score(),
-            format_number(score)
-        ));
+        out.push_str(&format!("- **{}**: {}\n", md.score, format_number(score)));
     }
     if let Some(fb) = &attempt.feedback_html {
-        let md = html_to_markdown(fb);
-        if !md.is_empty() {
-            out.push_str(&format!("\n## {}\n\n", i18n.lbl_feedback()));
-            out.push_str(&md);
+        let rendered = html_to_markdown(fb);
+        if !rendered.is_empty() {
+            out.push_str(&format!("\n## {}\n\n", md.feedback));
+            out.push_str(&rendered);
         }
     }
     out
 }
 
 pub fn render_announcement(ann: &Announcement, i18n: I18n) -> String {
+    let md = i18n.md();
     let mut out = format!("# {}\n\n", ann.title.trim());
     out.push_str(&format!(
         "- **{}**: {}\n",
-        i18n.lbl_published(),
+        md.published,
         format_local_time(ann.created)
     ));
     if let Some(modified) = ann.modified
@@ -408,7 +408,7 @@ pub fn render_announcement(ann: &Announcement, i18n: I18n) -> String {
     {
         out.push_str(&format!(
             "- **{}**: {}\n",
-            i18n.lbl_modified(),
+            md.modified,
             format_local_time(modified)
         ));
     }
@@ -421,34 +421,32 @@ pub fn render_announcement(ann: &Announcement, i18n: I18n) -> String {
 }
 
 pub fn render_grades(course: &Course, grades: &CourseGrade, i18n: I18n) -> String {
-    let mut out = format!("# {} — {}\n\n", course.title, i18n.lbl_grades_title());
+    let md = i18n.md();
+    let mut out = format!("# {} — {}\n\n", course.title, md.grades_title);
 
     if let Some(total) = &grades.total
         && let Some(s) = format_grade_score(total)
     {
-        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_total(), s));
+        out.push_str(&format!("- **{}**: {}\n", md.total, s));
     }
     if let Some(wt) = &grades.weighted_total
         && let Some(s) = format_grade_score(wt)
     {
-        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_weighted_total(), s));
+        out.push_str(&format!("- **{}**: {}\n", md.weighted_total, s));
     }
     if !out.ends_with("\n\n") {
         out.push('\n');
     }
 
     if grades.items.is_empty() {
-        out.push_str(i18n.lbl_no_grades());
+        out.push_str(md.no_grades);
         out.push('\n');
         return out;
     }
 
     out.push_str(&format!(
         "| {} | {} | {} | {} |\n",
-        i18n.lbl_item(),
-        i18n.lbl_due_date(),
-        i18n.lbl_score(),
-        i18n.lbl_status()
+        md.item, md.due_date, md.score, md.status
     ));
     out.push_str("| --- | --- | --- | --- |\n");
 
@@ -494,14 +492,15 @@ fn format_grade_score(item: &GradeItem) -> Option<String> {
 }
 
 fn format_grade_status(item: &GradeItem, i18n: I18n) -> &'static str {
+    let md = i18n.md();
     if item.is_exempt() {
-        i18n.lbl_status_exempt()
+        md.status_exempt
     } else if item.is_pending() {
-        i18n.lbl_status_pending()
+        md.status_pending
     } else if item.is_graded() {
-        i18n.lbl_status_graded()
+        md.status_graded
     } else {
-        i18n.lbl_status_unsubmitted()
+        md.status_unsubmitted
     }
 }
 

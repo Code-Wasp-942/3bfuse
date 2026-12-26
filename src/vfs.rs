@@ -837,8 +837,9 @@ impl Vfs {
         let courses = self.fetch_enrollments().await?;
         let mut children = Vec::new();
 
+        let p = self.i18n.paths();
         if let Some(latest) = Self::latest_term_dir(&courses) {
-            let target = format!("{}/{}", self.i18n.dir_terms(), latest);
+            let target = format!("{}/{latest}", p.terms);
             let (ino, file_type) = self.upsert_node(
                 "current".to_string(),
                 ROOT_INO,
@@ -846,7 +847,7 @@ impl Vfs {
                 self.mount_time,
             );
             children.push(DirChild {
-                name: self.i18n.dir_current().to_string(),
+                name: p.current.to_string(),
                 ino,
                 file_type,
             });
@@ -859,7 +860,7 @@ impl Vfs {
             self.mount_time,
         );
         children.push(DirChild {
-            name: self.i18n.dir_terms().to_string(),
+            name: p.terms.to_string(),
             ino,
             file_type,
         });
@@ -917,7 +918,7 @@ impl Vfs {
                 self.mount_time,
             );
             children.push(DirChild {
-                name: self.i18n.dir_uncategorized().to_string(),
+                name: self.i18n.paths().uncategorized.to_string(),
                 ino,
                 file_type,
             });
@@ -970,9 +971,10 @@ impl Vfs {
         course_id: &str,
         is_current: bool,
     ) -> Vec<DirChild> {
+        let p = self.i18n.paths();
         let sections: Vec<(String, String, NodeKind)> = vec![
             (
-                self.i18n.dir_contents().to_string(),
+                p.contents.to_string(),
                 format!("course:{course_id}:contents"),
                 NodeKind::ContentsRoot {
                     course_id: course_id.to_string(),
@@ -980,7 +982,7 @@ impl Vfs {
                 },
             ),
             (
-                self.i18n.dir_assignments().to_string(),
+                p.assignments.to_string(),
                 format!("course:{course_id}:assignments"),
                 NodeKind::AssignmentsDir {
                     course_id: course_id.to_string(),
@@ -988,7 +990,7 @@ impl Vfs {
                 },
             ),
             (
-                self.i18n.dir_announcements().to_string(),
+                p.announcements.to_string(),
                 format!("course:{course_id}:announcements"),
                 NodeKind::AnnouncementsDir {
                     course_id: course_id.to_string(),
@@ -996,7 +998,7 @@ impl Vfs {
                 },
             ),
             (
-                self.i18n.file_grades().to_string(),
+                p.grades_file.to_string(),
                 format!("course:{course_id}:grades"),
                 NodeKind::LazyGradesFile {
                     course_id: course_id.to_string(),
@@ -1049,7 +1051,8 @@ impl Vfs {
         let mut used = HashMap::new();
 
         if let Some(readme) = folder_readme {
-            let rname = deduplicate_name(self.i18n.file_readme().to_string(), true, &mut used);
+            let rname =
+                deduplicate_name(self.i18n.paths().readme_file.to_string(), true, &mut used);
             let (ino, file_type) = self.upsert_node(
                 format!(
                     "course:{course_id}:folder_readme:{}",
@@ -1081,7 +1084,7 @@ impl Vfs {
                 && let Some(canonical) = assignment_names.get(&item.id)
             {
                 let prefix = "../".repeat(depth);
-                let target = format!("{prefix}{}/{canonical}", self.i18n.dir_assignments());
+                let target = format!("{prefix}{}/{canonical}", self.i18n.paths().assignments);
                 let (ino, file_type) = self.upsert_node(
                     format!("course:{course_id}:content_assign_link:{}", item.id),
                     parent_ino,
@@ -1152,7 +1155,8 @@ impl Vfs {
 
         if item.has_readme_info() || files.is_empty() {
             let md = render_content_readme(item, self.i18n).into_bytes();
-            let rname = deduplicate_name(self.i18n.file_readme().to_string(), true, &mut used);
+            let rname =
+                deduplicate_name(self.i18n.paths().readme_file.to_string(), true, &mut used);
             let (ino, file_type) = self.upsert_node(
                 format!("course:{course_id}:item_readme:{content_id}"),
                 parent_ino,
@@ -1338,16 +1342,17 @@ impl Vfs {
             .map(|dt| UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64))
             .unwrap_or(self.mount_time);
 
+        let p = self.i18n.paths();
         let entries = vec![
             (
-                self.i18n.file_info().to_string(),
+                p.info_file.to_string(),
                 format!("course:{course_id}:assignment_info:{content_id}"),
                 NodeKind::VirtualFile {
                     content: Arc::new(info_md),
                 },
             ),
             (
-                self.i18n.dir_attachments().to_string(),
+                p.attachments.to_string(),
                 format!("course:{course_id}:assignment_atts:{content_id}"),
                 NodeKind::AssignmentAttachmentsDir {
                     course_id: course_id.to_string(),
@@ -1357,7 +1362,7 @@ impl Vfs {
                 },
             ),
             (
-                self.i18n.dir_submissions().to_string(),
+                p.submissions.to_string(),
                 format!("course:{course_id}:assignment_subs:{content_id}"),
                 NodeKind::AssignmentSubmissionsDir {
                     course_id: course_id.to_string(),
@@ -1486,7 +1491,8 @@ impl Vfs {
             .unwrap_or(self.mount_time);
 
         let fb_md = render_attempt_feedback(attempt, self.i18n).into_bytes();
-        let fb_name = deduplicate_name(self.i18n.file_feedback().to_string(), true, &mut used);
+        let fb_name =
+            deduplicate_name(self.i18n.paths().feedback_file.to_string(), true, &mut used);
         let (fb_ino, fb_ft) = self.upsert_node(
             format!("course:{course_id}:attempt_fb:{}", attempt.id),
             parent_ino,
