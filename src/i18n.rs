@@ -46,19 +46,18 @@ pub fn detect_system_locale() -> Locale {
         if let Ok(output) = Command::new("defaults")
             .args(["read", "-g", "AppleLanguages"])
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    let trimmed = line.trim().trim_matches(&['"', ',', '(', ')', ' '][..]);
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if trimmed.to_lowercase().starts_with("zh") {
-                        return Locale::Zh;
-                    }
-                    return Locale::En;
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim().trim_matches(&['"', ',', '(', ')', ' '][..]);
+                if trimmed.is_empty() {
+                    continue;
                 }
+                if trimmed.to_lowercase().starts_with("zh") {
+                    return Locale::Zh;
+                }
+                return Locale::En;
             }
         }
     }

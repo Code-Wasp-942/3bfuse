@@ -39,12 +39,7 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn mount_args(
-    exe: &Path,
-    mount_point: &Path,
-    lang: LangSetting,
-    ascii_paths: bool,
-) -> Vec<String> {
+fn mount_args(exe: &Path, mount_point: &Path, lang: LangSetting, ascii_paths: bool) -> Vec<String> {
     let mut args = vec![exe.display().to_string()];
     match lang {
         LangSetting::En => {
@@ -79,10 +74,10 @@ pub fn render_plist(
         .map(|a| format!("        <string>{}</string>\n", xml_escape(a)))
         .collect();
     let log_xml = xml_escape(&log_path.display().to_string());
-    let path_env = xml_escape(
-        &std::env::var("PATH")
-            .unwrap_or_else(|_| "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/sbin".to_string()),
-    );
+    let path_env =
+        xml_escape(&std::env::var("PATH").unwrap_or_else(|_| {
+            "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/sbin".to_string()
+        }));
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -316,17 +311,25 @@ pub fn status(i18n: I18n) -> anyhow::Result<()> {
     }
     let uid = unsafe { libc::geteuid() };
     let target = format!("gui/{uid}/{AGENT_LABEL}");
-    let out = Command::new("launchctl").args(["print", &target]).output()?;
+    let out = Command::new("launchctl")
+        .args(["print", &target])
+        .output()?;
     if out.status.success() {
         println!(
             "{} ({})",
-            i18n.t("LaunchAgent: installed & loaded", "LaunchAgent：已安装并加载"),
+            i18n.t(
+                "LaunchAgent: installed & loaded",
+                "LaunchAgent：已安装并加载"
+            ),
             plist.display()
         );
     } else {
         println!(
             "{} ({})",
-            i18n.t("LaunchAgent: installed (not loaded)", "LaunchAgent：已安装（未加载）"),
+            i18n.t(
+                "LaunchAgent: installed (not loaded)",
+                "LaunchAgent：已安装（未加载）"
+            ),
             plist.display()
         );
     }

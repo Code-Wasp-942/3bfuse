@@ -46,14 +46,17 @@ impl BlackboardFs {
 impl AsyncFilesystem for BlackboardFs {
     async fn lookup(
         &self,
-        _context: &RequestContext,
+        context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
     ) -> FuseResult<EntryResponse> {
         let Some(name_str) = name.to_str() else {
             return Err(Errno::ENOENT);
         };
-        match self.vfs.lookup(parent.0, name_str).await {
+        let res = context
+            .interruptible(self.vfs.lookup(parent.0, name_str))
+            .await?;
+        match res {
             Ok(Some(attr)) => Ok(EntryResponse::new(
                 KERNEL_ATTR_TTL,
                 KERNEL_ENTRY_TTL,
@@ -70,21 +73,18 @@ impl AsyncFilesystem for BlackboardFs {
 
     async fn getattr(
         &self,
-        _context: &RequestContext,
+        context: &RequestContext,
         ino: INodeNo,
         _file_handle: Option<FileHandle>,
     ) -> FuseResult<AttrResponse> {
-        match self.vfs.getattr(ino.0).await {
+        let attr = context.interruptible(self.vfs.getattr(ino.0)).await?;
+        match attr {
             Some(attr) => Ok(AttrResponse::new(KERNEL_ATTR_TTL, attr.to_fuser_attr())),
             None => Err(Errno::ENOENT),
         }
     }
 
-    async fn readlink(
-        &self,
-        _context: &RequestContext,
-        ino: INodeNo,
-    ) -> FuseResult<PathBuf> {
+    async fn readlink(&self, _context: &RequestContext, ino: INodeNo) -> FuseResult<PathBuf> {
         match self.vfs.readlink(ino.0).await {
             Some(target) => Ok(PathBuf::from(target)),
             None => Err(Errno::EINVAL),
@@ -93,7 +93,7 @@ impl AsyncFilesystem for BlackboardFs {
 
     async fn readdir(
         &self,
-        _context: &RequestContext,
+        context: &RequestContext,
         ino: INodeNo,
         _file_handle: FileHandle,
         offset: u64,
@@ -106,7 +106,7 @@ impl AsyncFilesystem for BlackboardFs {
             return Err(Errno::ENOTDIR);
         }
 
-        let children = match self.vfs.list_dir(ino.0).await {
+        let children = match context.interruptible(self.vfs.list_dir(ino.0)).await? {
             Ok(list) => list,
             Err(e) => {
                 log::warn!("readdir({}) error: {e:#}", ino.0);
@@ -116,14 +116,21 @@ impl AsyncFilesystem for BlackboardFs {
 
         let mut all: Vec<(u64, String, FileType)> = Vec::with_capacity(children.len() + 2);
         all.push((ino.0, ".".to_string(), FileType::Directory));
-        all.push((node.parent.max(ROOT_INO), "..".to_string(), FileType::Directory));
+        all.push((
+            node.parent.max(ROOT_INO),
+            "..".to_string(),
+            FileType::Directory,
+        ));
         for ch in children {
             all.push((ch.ino, ch.name, ch.file_type.to_fuser()));
         }
 
         for (i, (entry_ino, name, ft)) in all.into_iter().enumerate().skip(offset as usize) {
             let next_offset = (i + 1) as u64;
-            if builder.add(next_offset, &name, INodeNo(entry_ino), ft).is_err() {
+            if builder
+                .add(next_offset, &name, INodeNo(entry_ino), ft)
+                .is_err()
+            {
                 break;
             }
         }
@@ -133,7 +140,7 @@ impl AsyncFilesystem for BlackboardFs {
 
     async fn open(
         &self,
-        _context: &RequestContext,
+        context: &RequestContext,
         ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
@@ -142,7 +149,7 @@ impl AsyncFilesystem for BlackboardFs {
             return Err(Errno::EROFS);
         }
 
-        let backing = match self.vfs.open_file(ino.0).await {
+        let backing = match context.interruptible(self.vfs.open_file(ino.0)).await? {
             Ok(b) => b,
             Err(e) => {
                 log::warn!("open({}) error: {e:#}", ino.0);
@@ -159,10 +166,14 @@ impl AsyncFilesystem for BlackboardFs {
                 size,
                 direct_io,
             } => {
-                let file = File::open(&path).map_err(|e| {
-                    log::warn!("open cached blob {} failed: {e}", path.display());
-                    Errno::EIO
-                })?;
+                let open_path = path.clone();
+                let file = tokio::task::spawn_blocking(move || File::open(&open_path))
+                    .await
+                    .map_err(|_| Errno::EIO)?
+                    .map_err(|e| {
+                        log::warn!("open cached blob {} failed: {e}", path.display());
+                        Errno::EIO
+                    })?;
                 let ff = if direct_io {
                     FopenFlags::FOPEN_DIRECT_IO
                 } else {
@@ -185,7 +196,7 @@ impl AsyncFilesystem for BlackboardFs {
 
     async fn read(
         &self,
-        _context: &RequestContext,
+        context: &RequestContext,
         _ino: INodeNo,
         file_handle: FileHandle,
         offset: u64,
@@ -216,25 +227,28 @@ impl AsyncFilesystem for BlackboardFs {
                     return Ok(ReadResponse::new(Vec::<u8>::new()));
                 }
                 let to_read = (size as u64).min(total - offset) as usize;
-                let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                    let mut buf = vec![0u8; to_read];
-                    let mut filled = 0usize;
-                    while filled < to_read {
-                        let n = file.read_at(&mut buf[filled..], offset + filled as u64)?;
-                        if n == 0 {
-                            break;
-                        }
-                        filled += n;
-                    }
-                    buf.truncate(filled);
-                    Ok(buf)
-                })
-                .await
-                .map_err(|_| Errno::EIO)?
-                .map_err(|e| {
-                    log::warn!("read_at error: {e}");
-                    Errno::EIO
-                })?;
+                let data = context
+                    .interruptible(tokio::task::spawn_blocking(
+                        move || -> std::io::Result<Vec<u8>> {
+                            let mut buf = vec![0u8; to_read];
+                            let mut filled = 0usize;
+                            while filled < to_read {
+                                let n = file.read_at(&mut buf[filled..], offset + filled as u64)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                filled += n;
+                            }
+                            buf.truncate(filled);
+                            Ok(buf)
+                        },
+                    ))
+                    .await?
+                    .map_err(|_| Errno::EIO)?
+                    .map_err(|e| {
+                        log::warn!("read_at error: {e}");
+                        Errno::EIO
+                    })?;
                 Ok(ReadResponse::new(data))
             }
         }
@@ -252,11 +266,7 @@ impl AsyncFilesystem for BlackboardFs {
         Ok(())
     }
 
-    async fn statfs(
-        &self,
-        _context: &RequestContext,
-        _ino: INodeNo,
-    ) -> FuseResult<StatfsResponse> {
+    async fn statfs(&self, _context: &RequestContext, _ino: INodeNo) -> FuseResult<StatfsResponse> {
         let mut resp = StatfsResponse::default();
         resp.bsize = 4096;
         resp.frsize = 4096;
@@ -324,10 +334,13 @@ impl FuseMount {
         fuse_cfg.mount_options = opts;
         fuse_cfg.n_threads = Some(4);
 
-        let fs = BlackboardFs::new(vfs);
+        let fs = BlackboardFs::new(vfs.clone());
         let adapter = AsyncAdapter::with_runtime(fs, rt);
         let session = fuser::spawn_mount(adapter, mount_point, &fuse_cfg)
             .with_context(|| format!("mount FUSE at {}", mount_point.display()))?;
+
+        // Attach kernel notifier so background SWR refreshes & `3bfuse refresh` invalidate caches.
+        vfs.set_notifier(session.notifier());
 
         Ok(Self {
             session: Some(session),

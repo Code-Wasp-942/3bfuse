@@ -60,19 +60,62 @@ impl BlackboardClient {
     where
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
-        let _permit = self.sem.acquire().await.context("acquire HTTP semaphore")?;
-        let resp = build(&self.auth.http).send().await?;
-        if is_login_redirect(&resp) {
-            drop(_permit);
-            self.auth.try_reauth().await?;
-            let _permit2 = self.sem.acquire().await.context("acquire HTTP semaphore")?;
-            let retry = build(&self.auth.http).send().await?;
-            if is_login_redirect(&retry) {
+        for attempt in 0..2 {
+            let _permit = self.sem.acquire().await.context("acquire HTTP semaphore")?;
+            let resp = build(&self.auth.http).send().await?;
+            if is_login_redirect(&resp) {
+                drop(_permit);
+                if attempt == 0 {
+                    self.auth.try_reauth().await?;
+                    continue;
+                }
                 anyhow::bail!("Blackboard session unauthorized after re-auth");
             }
-            return Ok(retry);
+            return Ok(resp);
         }
-        Ok(resp)
+        unreachable!()
+    }
+
+    /// Unified authenticated body fetcher that also detects HTTP 200 HTML login pages
+    /// and transparently re-authenticates once without holding the concurrency permit.
+    async fn send_checked_bytes<F, P>(
+        &self,
+        url: &Url,
+        build: F,
+        is_unauth_body: P,
+    ) -> anyhow::Result<Vec<u8>>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+        P: Fn(&str, &[u8]) -> bool,
+    {
+        for attempt in 0..2 {
+            let resp = self.send_with_reauth(&build).await?;
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bytes = resp.bytes().await?;
+
+            if is_unauth_body(&content_type, &bytes) {
+                if attempt == 0 {
+                    self.auth.try_reauth().await?;
+                    continue;
+                }
+                anyhow::bail!("Blackboard login required for {}", url.path());
+            }
+
+            anyhow::ensure!(
+                status.is_success(),
+                "GET {} failed with HTTP {}",
+                url.path(),
+                status
+            );
+            return Ok(bytes.to_vec());
+        }
+        unreachable!()
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -81,49 +124,13 @@ impl BlackboardClient {
         query: &[(&str, &str)],
     ) -> anyhow::Result<T> {
         let url = Self::make_url(path, query)?;
-        let resp = self
-            .send_with_reauth(|c| c.get(url.clone()).header(ACCEPT, "application/json"))
+        let bytes = self
+            .send_checked_bytes(
+                &url,
+                |c| c.get(url.clone()).header(ACCEPT, "application/json"),
+                |ct, _| ct.contains("text/html"),
+            )
             .await?;
-
-        let status = resp.status();
-        let ct = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        let bytes = resp.bytes().await?;
-
-        if ct.contains("text/html") {
-            // Blackboard sometimes serves a 200 HTML login page when session cookies expire.
-            self.auth.try_reauth().await?;
-            let _permit = self.sem.acquire().await?;
-            let retry = self
-                .auth
-                .http
-                .get(url.clone())
-                .header(ACCEPT, "application/json")
-                .send()
-                .await?;
-            let retry_status = retry.status();
-            let retry_bytes = retry.bytes().await?;
-            anyhow::ensure!(
-                retry_status.is_success(),
-                "GET {} failed with HTTP {}",
-                url.path(),
-                retry_status
-            );
-            return serde_json::from_slice(&retry_bytes)
-                .with_context(|| format!("decode JSON from {}", url.path()));
-        }
-
-        anyhow::ensure!(
-            status.is_success(),
-            "GET {} failed with HTTP {}",
-            url.path(),
-            status
-        );
-
         serde_json::from_slice(&bytes).with_context(|| format!("decode JSON from {}", url.path()))
     }
 
@@ -166,45 +173,21 @@ impl BlackboardClient {
 
     async fn get_html(&self, path: &str, query: &[(&str, &str)]) -> anyhow::Result<String> {
         let url = Self::make_url(path, query)?;
-        let resp = self
-            .send_with_reauth(|c| {
-                c.get(url.clone())
-                    .header(ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
-            })
+        let bytes = self
+            .send_checked_bytes(
+                &url,
+                |c| {
+                    c.get(url.clone())
+                        .header(ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+                },
+                |_, body| {
+                    std::str::from_utf8(body)
+                        .map(looks_like_login_html)
+                        .unwrap_or(false)
+                },
+            )
             .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if looks_like_login_html(&text) {
-            self.auth.try_reauth().await?;
-            let _permit = self.sem.acquire().await?;
-            let retry = self
-                .auth
-                .http
-                .get(url.clone())
-                .header(ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
-                .send()
-                .await?;
-            anyhow::ensure!(
-                retry.status().is_success(),
-                "GET {} failed with HTTP {}",
-                url.path(),
-                retry.status()
-            );
-            let retry_text = retry.text().await?;
-            anyhow::ensure!(
-                !looks_like_login_html(&retry_text),
-                "Blackboard login required for {}",
-                url.path()
-            );
-            return Ok(retry_text);
-        }
-        anyhow::ensure!(
-            status.is_success(),
-            "GET {} failed with HTTP {}",
-            url.path(),
-            status
-        );
-        Ok(text)
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub async fn profile(&self) -> anyhow::Result<UserProfile> {
@@ -251,7 +234,11 @@ impl BlackboardClient {
                 sort_key,
             });
         }
-        terms.sort_by(|a, b| b.sort_key.cmp(&a.sort_key).then_with(|| a.name.cmp(&b.name)));
+        terms.sort_by(|a, b| {
+            b.sort_key
+                .cmp(&a.sort_key)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         Ok(terms)
     }
 
@@ -363,9 +350,7 @@ impl BlackboardClient {
             None => format!("/learn/api/v1/courses/{course_id}/contents"),
         };
 
-        let dtos: Vec<ContentDto> = self
-            .get_all_pages(&path, &[("limit", "200")], 20)
-            .await?;
+        let dtos: Vec<ContentDto> = self.get_all_pages(&path, &[("limit", "200")], 20).await?;
 
         // Augment folder contents with multi-attachments scraped from listContent.jsp.
         let scraped_map = if let Some(folder_id) = parent_id {
@@ -405,11 +390,13 @@ impl BlackboardClient {
 
         // For pure File items whose REST payload lacked permanentUrl, try resolving the redirect URL.
         for item in &mut items {
-            if item.kind == ContentKind::File && item.all_files().is_empty() {
-                if let Ok(Some(file)) = self.resolve_content_file_redirect(course_id, &item.id).await
-                {
-                    item.file = Some(file);
-                }
+            if item.kind == ContentKind::File
+                && item.all_files().is_empty()
+                && let Ok(Some(file)) = self
+                    .resolve_content_file_redirect(course_id, &item.id)
+                    .await
+            {
+                item.file = Some(file);
             }
         }
 
@@ -452,7 +439,8 @@ impl BlackboardClient {
             )
             .await?;
         static DOC_LOC_RE: OnceLock<Regex> = OnceLock::new();
-        let re = DOC_LOC_RE.get_or_init(|| Regex::new(r"document\.location\s*=\s*'([^']+)'").unwrap());
+        let re =
+            DOC_LOC_RE.get_or_init(|| Regex::new(r"document\.location\s*=\s*'([^']+)'").unwrap());
         let Some(caps) = re.captures(&html) else {
             return Ok(None);
         };
@@ -525,7 +513,7 @@ impl BlackboardClient {
             })
             .collect();
 
-        list.sort_by(|a, b| b.created.cmp(&a.created));
+        list.sort_by_key(|a| std::cmp::Reverse(a.created));
         Ok(list)
     }
 
@@ -621,10 +609,7 @@ impl BlackboardClient {
             .iter()
             .find(|i| i.column.is_total() && !i.column.is_weighted_total())
             .cloned();
-        let weighted_total = all
-            .iter()
-            .find(|i| i.column.is_weighted_total())
-            .cloned();
+        let weighted_total = all.iter().find(|i| i.column.is_weighted_total()).cloned();
         let mut items: Vec<GradeItem> = all.into_iter().filter(|i| !i.column.is_total()).collect();
         items.sort_by(|a, b| match (a.column.due_date, b.column.due_date) {
             (Some(la), Some(lb)) if la != lb => la.cmp(&lb),
@@ -691,8 +676,9 @@ impl BlackboardClient {
             results: Vec<AttemptDto>,
         }
 
-        let path =
-            format!("/learn/api/public/v2/courses/{course_id}/gradebook/columns/{column_id}/attempts");
+        let path = format!(
+            "/learn/api/public/v2/courses/{course_id}/gradebook/columns/{column_id}/attempts"
+        );
         let dtos = match self.get_json::<AttemptsDto>(&path, &[]).await {
             Ok(d) => d.results,
             Err(e) => {
@@ -786,12 +772,10 @@ impl BlackboardClient {
                         .headers()
                         .get(CONTENT_RANGE)
                         .and_then(|v| v.to_str().ok())
+                        && let Some((_, total_str)) = cr.rsplit_once('/')
+                        && let Ok(total) = total_str.trim().parse::<u64>()
                     {
-                        if let Some((_, total_str)) = cr.rsplit_once('/') {
-                            if let Ok(total) = total_str.trim().parse::<u64>() {
-                                size = Some(total);
-                            }
-                        }
+                        size = Some(total);
                     }
                 } else if range_resp.status() == reqwest::StatusCode::OK {
                     size = range_resp
@@ -906,9 +890,7 @@ struct ContentDto {
 }
 
 fn content_from_dto(dto: ContentDto, course_id: &str) -> CourseContent {
-    let handler = dto
-        .content_handler
-        .unwrap_or_else(|| "unknown".to_string());
+    let handler = dto.content_handler.unwrap_or_else(|| "unknown".to_string());
     let payload = dto
         .content_detail
         .as_ref()
@@ -1023,7 +1005,9 @@ pub fn parse_folder_attachments_html(html: &str) -> HashMap<String, Vec<ContentF
         }
 
         let mut name: String = a.text().collect::<String>();
-        name = name.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}').to_string();
+        name = name
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}')
+            .to_string();
         if name.is_empty() {
             name = url
                 .path_segments()

@@ -1,5 +1,4 @@
-use crate::blackboard::BlackboardClient;
-use crate::cache::{CacheStats, CacheStore};
+use crate::cache::CacheStats;
 use crate::config::Config;
 use crate::i18n::I18n;
 use crate::markdown::{
@@ -7,11 +6,14 @@ use crate::markdown::{
     render_content_readme, render_grades,
 };
 use crate::models::{
-    Announcement, AssignmentAttempt, ContentFile, ContentKind, Course, CourseContent, CourseGrade,
-    GradeItem, deduplicate_name, format_ordered_name, sanitize_filename,
+    AssignmentAttempt, ContentFile, ContentKind, Course, CourseContent, CourseRole, GradeItem,
+    deduplicate_name, format_ordered_name, sanitize_filename,
 };
+use crate::repo::BlackboardSource;
+use crate::sync::KeyedLocks;
+use fuser::{INodeNo, Notifier};
 use futures_util::future::join_all;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +27,16 @@ pub enum FsFileType {
     Directory,
     RegularFile,
     Symlink,
+}
+
+impl FsFileType {
+    pub fn to_fuser(self) -> fuser::FileType {
+        match self {
+            Self::Directory => fuser::FileType::Directory,
+            Self::RegularFile => fuser::FileType::RegularFile,
+            Self::Symlink => fuser::FileType::Symlink,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,20 +53,15 @@ pub struct FsAttr {
 
 impl FsAttr {
     pub fn to_fuser_attr(self) -> fuser::FileAttr {
-        let kind = match self.kind {
-            FsFileType::Directory => fuser::FileType::Directory,
-            FsFileType::RegularFile => fuser::FileType::RegularFile,
-            FsFileType::Symlink => fuser::FileType::Symlink,
-        };
         fuser::FileAttr {
-            ino: fuser::INodeNo(self.ino),
+            ino: INodeNo(self.ino),
             size: self.size,
             blocks: self.size.div_ceil(512),
             atime: self.mtime,
             mtime: self.mtime,
             ctime: self.mtime,
             crtime: self.mtime,
-            kind,
+            kind: self.kind.to_fuser(),
             perm: self.perm,
             nlink: self.nlink,
             uid: self.uid,
@@ -62,16 +69,6 @@ impl FsAttr {
             rdev: 0,
             blksize: 4096,
             flags: 0,
-        }
-    }
-}
-
-impl FsFileType {
-    pub fn to_fuser(self) -> fuser::FileType {
-        match self {
-            Self::Directory => fuser::FileType::Directory,
-            Self::RegularFile => fuser::FileType::RegularFile,
-            Self::Symlink => fuser::FileType::Symlink,
         }
     }
 }
@@ -162,7 +159,6 @@ pub enum NodeKind {
 pub struct DirChild {
     pub name: String,
     pub ino: u64,
-    #[allow(dead_code)]
     pub file_type: FsFileType,
 }
 
@@ -189,7 +185,9 @@ impl Node {
 
     pub fn size(&self) -> u64 {
         match &self.kind {
-            NodeKind::CurrentSymlink { target } | NodeKind::Symlink { target } => target.len() as u64,
+            NodeKind::CurrentSymlink { target } | NodeKind::Symlink { target } => {
+                target.len() as u64
+            }
             NodeKind::VirtualFile { content } => content.len() as u64,
             NodeKind::LazyGradesFile { cached, .. } => {
                 cached.as_ref().map(|c| c.len() as u64).unwrap_or(0)
@@ -238,15 +236,17 @@ pub fn is_ignored_macos_name(name: &str) -> bool {
         )
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct IndexedAssignment {
-    canonical_name: String,
-    content: CourseContent,
+pub enum OpenFileBacking {
+    Memory(Arc<Vec<u8>>),
+    DiskFile {
+        path: PathBuf,
+        size: u64,
+        direct_io: bool,
+    },
 }
 
 pub struct Vfs {
-    bb: Arc<BlackboardClient>,
-    cache: Arc<CacheStore>,
+    source: Arc<dyn BlackboardSource>,
     config: Config,
     pub i18n: I18n,
     uid: u32,
@@ -255,18 +255,14 @@ pub struct Vfs {
     nodes: RwLock<HashMap<u64, Node>>,
     key_to_ino: RwLock<HashMap<String, u64>>,
     courses_index: RwLock<HashMap<String, Course>>,
-    dir_locks: RwLock<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
-    assignment_index_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    dir_locks: KeyedLocks<u64>,
+    revalidating: Mutex<HashSet<u64>>,
+    notifier: RwLock<Option<Notifier>>,
     mount_time: SystemTime,
 }
 
 impl Vfs {
-    pub fn new(
-        bb: Arc<BlackboardClient>,
-        cache: Arc<CacheStore>,
-        config: Config,
-        i18n: I18n,
-    ) -> Self {
+    pub fn new(source: Arc<dyn BlackboardSource>, config: Config, i18n: I18n) -> Self {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         let now = SystemTime::now();
@@ -286,8 +282,7 @@ impl Vfs {
         key_to_ino.insert("root".to_string(), ROOT_INO);
 
         Self {
-            bb,
-            cache,
+            source,
             config,
             i18n,
             uid,
@@ -296,14 +291,25 @@ impl Vfs {
             nodes: RwLock::new(nodes),
             key_to_ino: RwLock::new(key_to_ino),
             courses_index: RwLock::new(HashMap::new()),
-            dir_locks: RwLock::new(HashMap::new()),
-            assignment_index_locks: RwLock::new(HashMap::new()),
+            dir_locks: KeyedLocks::new(),
+            revalidating: Mutex::new(HashSet::new()),
+            notifier: RwLock::new(None),
             mount_time: now,
         }
     }
 
+    pub fn set_notifier(&self, notifier: Notifier) {
+        *self.notifier.write() = Some(notifier);
+    }
+
+    fn notify_inval(&self, ino: u64) {
+        if let Some(notifier) = self.notifier.read().as_ref() {
+            let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
+        }
+    }
+
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        self.source.cache_stats()
     }
 
     pub fn inode_count(&self) -> usize {
@@ -318,22 +324,6 @@ impl Vfs {
         }
     }
 
-    fn dir_lock(&self, ino: u64) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.dir_locks.write();
-        locks
-            .entry(ino)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    fn assignment_index_lock(&self, course_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.assignment_index_locks.write();
-        locks
-            .entry(course_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
     fn upsert_node(
         &self,
         key: String,
@@ -341,25 +331,21 @@ impl Vfs {
         kind: NodeKind,
         mtime: SystemTime,
     ) -> (u64, FsFileType) {
-        let existing_ino = self.key_to_ino.read().get(&key).copied();
-        if let Some(ino) = existing_ino {
+        if let Some(ino) = self.key_to_ino.read().get(&key).copied() {
             let mut nodes = self.nodes.write();
             if let Some(node) = nodes.get_mut(&ino) {
                 node.parent = parent;
-                // Preserve cached RemoteFile size if new size is None.
                 match (&node.kind, &kind) {
                     (
                         NodeKind::RemoteFile {
                             size: old_size,
-                            size_known: old_known,
+                            size_known: true,
                             ..
                         },
                         NodeKind::RemoteFile {
-                            url,
-                            size: None,
-                            ..
+                            url, size: None, ..
                         },
-                    ) if *old_known => {
+                    ) => {
                         node.kind = NodeKind::RemoteFile {
                             url: url.clone(),
                             size: *old_size,
@@ -386,11 +372,9 @@ impl Vfs {
                             fetched_at: *old_fetched,
                         };
                     }
-                    _ => {
-                        node.kind = kind;
-                    }
+                    _ => node.kind = kind,
                 }
-                if mtime != SystemTime::UNIX_EPOCH {
+                if mtime != UNIX_EPOCH {
                     node.mtime = mtime;
                 }
                 return (ino, node.file_type());
@@ -416,7 +400,7 @@ impl Vfs {
         self.nodes.read().get(&ino).cloned()
     }
 
-    pub async fn getattr(&self, ino: u64) -> Option<FsAttr> {
+    pub async fn getattr(self: &Arc<Self>, ino: u64) -> Option<FsAttr> {
         let node = self.get_node(ino)?;
         match node.kind {
             NodeKind::LazyGradesFile {
@@ -425,11 +409,13 @@ impl Vfs {
                 ref cached,
                 fetched_at,
             } => {
-                let stale = fetched_at
-                    .map(|t| t.elapsed() >= self.ttl_for(is_current))
-                    .unwrap_or(true);
-                if cached.is_none() || stale {
+                if cached.is_none() {
                     let _ = self.populate_grades_file(ino, course_id, is_current).await;
+                } else if fetched_at
+                    .map(|t| t.elapsed() >= self.ttl_for(is_current))
+                    .unwrap_or(true)
+                {
+                    self.spawn_grades_revalidate(ino, course_id.clone(), is_current);
                 }
             }
             NodeKind::RemoteFile {
@@ -438,24 +424,21 @@ impl Vfs {
                 ..
             } => {
                 let head = self
-                    .cache
-                    .resolve_head(&self.bb, url, self.config.past_term_ttl_secs)
+                    .source
+                    .resolve_head(url, self.config.past_term_ttl_secs)
                     .await;
                 let mut nodes = self.nodes.write();
                 if let Some(n) = nodes.get_mut(&ino) {
                     if let NodeKind::RemoteFile {
                         size, size_known, ..
                     } = &mut n.kind
+                        && let Some(sz) = head.size
                     {
-                        if let Some(sz) = head.size {
-                            *size = Some(sz);
-                            *size_known = true;
-                        }
+                        *size = Some(sz);
+                        *size_known = true;
                     }
-                    if let Some(ts) = head.mtime {
-                        if ts > 0 {
-                            n.mtime = UNIX_EPOCH + Duration::from_secs(ts as u64);
-                        }
+                    if let Some(ts) = head.mtime.filter(|&t| t > 0) {
+                        n.mtime = UNIX_EPOCH + Duration::from_secs(ts as u64);
                     }
                 }
             }
@@ -464,7 +447,11 @@ impl Vfs {
         self.get_node(ino).map(|n| n.to_attr(self.uid, self.gid))
     }
 
-    pub async fn lookup(&self, parent: u64, name: &str) -> anyhow::Result<Option<FsAttr>> {
+    pub async fn lookup(
+        self: &Arc<Self>,
+        parent: u64,
+        name: &str,
+    ) -> anyhow::Result<Option<FsAttr>> {
         if is_ignored_macos_name(name) {
             return Ok(None);
         }
@@ -475,8 +462,7 @@ impl Vfs {
         Ok(self.getattr(child.ino).await)
     }
 
-    /// Resolve a FUSE path (e.g. `/Terms/2026-2027-1/Course/Grades.md`) to its inode.
-    pub async fn resolve_path(&self, path: &str) -> anyhow::Result<Option<u64>> {
+    pub async fn resolve_path(self: &Arc<Self>, path: &str) -> anyhow::Result<Option<u64>> {
         let trimmed = path.trim_matches('/');
         if trimmed.is_empty() {
             return Ok(Some(ROOT_INO));
@@ -502,27 +488,69 @@ impl Vfs {
         }
     }
 
-    pub async fn list_dir(&self, ino: u64) -> anyhow::Result<Vec<DirChild>> {
+    /// List directory children with true stale-while-revalidate (SWR):
+    /// - Fresh: returns cached children immediately.
+    /// - Stale: returns cached children immediately and refreshes in the background,
+    ///   pushing a kernel `inval_inode` notification on completion.
+    /// - Unloaded (first access or after explicit `refresh`): fetches synchronously (single-flight).
+    pub async fn list_dir(self: &Arc<Self>, ino: u64) -> anyhow::Result<Vec<DirChild>> {
         let Some(snapshot) = self.get_node(ino) else {
             anyhow::bail!("inode {ino} not found");
         };
         let ttl = self.node_ttl(&snapshot.kind);
         if let Some(loaded) = snapshot.loaded_at {
-            if loaded.elapsed() < ttl {
-                return Ok(snapshot.children);
+            if loaded.elapsed() >= ttl {
+                self.spawn_dir_revalidate(ino);
             }
+            return Ok(snapshot.children);
         }
 
-        let lock = self.dir_lock(ino);
+        self.load_dir_now(ino, false).await
+    }
+
+    fn spawn_dir_revalidate(self: &Arc<Self>, ino: u64) {
+        if !self.revalidating.lock().insert(ino) {
+            return;
+        }
+        let vfs = Arc::clone(self);
+        tokio::spawn(async move {
+            let res = vfs.load_dir_now(ino, true).await;
+            vfs.revalidating.lock().remove(&ino);
+            match res {
+                Ok(_) => vfs.notify_inval(ino),
+                Err(e) => log::debug!("background SWR refresh failed for inode {ino}: {e}"),
+            }
+        });
+    }
+
+    fn spawn_grades_revalidate(self: &Arc<Self>, ino: u64, course_id: String, is_current: bool) {
+        if !self.revalidating.lock().insert(ino) {
+            return;
+        }
+        let vfs = Arc::clone(self);
+        tokio::spawn(async move {
+            let res = vfs.populate_grades_file(ino, &course_id, is_current).await;
+            vfs.revalidating.lock().remove(&ino);
+            match res {
+                Ok(_) => vfs.notify_inval(ino),
+                Err(e) => log::debug!("background grades SWR failed for {course_id}: {e}"),
+            }
+        });
+    }
+
+    async fn load_dir_now(&self, ino: u64, force_reload: bool) -> anyhow::Result<Vec<DirChild>> {
+        let lock = self.dir_locks.get(ino);
         let _guard = lock.lock().await;
 
         let Some(snapshot) = self.get_node(ino) else {
             anyhow::bail!("inode {ino} not found");
         };
-        if let Some(loaded) = snapshot.loaded_at {
-            if loaded.elapsed() < ttl {
-                return Ok(snapshot.children);
-            }
+        let ttl = self.node_ttl(&snapshot.kind);
+        if !force_reload
+            && let Some(loaded) = snapshot.loaded_at
+            && loaded.elapsed() < ttl
+        {
+            return Ok(snapshot.children);
         }
 
         let children = match &snapshot.kind {
@@ -572,7 +600,10 @@ impl Vfs {
             NodeKind::AssignmentsDir {
                 course_id,
                 is_current,
-            } => self.load_assignments_dir(ino, course_id, *is_current).await?,
+            } => {
+                self.load_assignments_dir(ino, course_id, *is_current)
+                    .await?
+            }
             NodeKind::AssignmentDir {
                 course_id,
                 content_id,
@@ -650,9 +681,7 @@ impl Vfs {
         }
     }
 
-    /// Open a regular file: ensures remote blobs are downloaded to disk cache and virtual files are materialized.
-    /// Returns `(is_virtual, cached_bytes_or_path, exact_size, size_was_unknown)`.
-    pub async fn open_file(&self, ino: u64) -> anyhow::Result<OpenFileBacking> {
+    pub async fn open_file(self: &Arc<Self>, ino: u64) -> anyhow::Result<OpenFileBacking> {
         let Some(node) = self.get_node(ino) else {
             anyhow::bail!("inode {ino} not found");
         };
@@ -664,32 +693,38 @@ impl Vfs {
                 cached,
                 fetched_at,
             } => {
-                let stale = fetched_at
-                    .map(|t| t.elapsed() >= self.ttl_for(is_current))
-                    .unwrap_or(true);
-                let data = if let Some(c) = cached.filter(|_| !stale) {
-                    c
-                } else {
-                    self.populate_grades_file(ino, &course_id, is_current).await?
+                let data = match cached {
+                    Some(c) => {
+                        if fetched_at
+                            .map(|t| t.elapsed() >= self.ttl_for(is_current))
+                            .unwrap_or(true)
+                        {
+                            self.spawn_grades_revalidate(ino, course_id, is_current);
+                        }
+                        c
+                    }
+                    None => {
+                        self.populate_grades_file(ino, &course_id, is_current)
+                            .await?
+                    }
                 };
                 Ok(OpenFileBacking::Memory(data))
             }
             NodeKind::RemoteFile {
                 url, size_known, ..
             } => {
-                let (path, exact_size) = self.cache.ensure_blob(&self.bb, &url).await?;
+                let (path, exact_size) = self.source.ensure_blob(&url).await?;
                 {
                     let mut nodes = self.nodes.write();
-                    if let Some(n) = nodes.get_mut(&ino) {
-                        if let NodeKind::RemoteFile {
+                    if let Some(n) = nodes.get_mut(&ino)
+                        && let NodeKind::RemoteFile {
                             size,
                             size_known: known,
                             ..
                         } = &mut n.kind
-                        {
-                            *size = Some(exact_size);
-                            *known = true;
-                        }
+                    {
+                        *size = Some(exact_size);
+                        *known = true;
                     }
                 }
                 Ok(OpenFileBacking::DiskFile {
@@ -702,54 +737,66 @@ impl Vfs {
         }
     }
 
-    /// Invalidate cached directory listings and SQLite metadata (all or matching a relative path).
+    /// Explicitly invalidate cached metadata (full or subtree) and notify the kernel.
     pub fn refresh(&self, target_path: Option<&str>) -> anyhow::Result<usize> {
-        if let Some(raw) = target_path.map(str::trim).filter(|s| !s.is_empty() && *s != "/") {
-            let trimmed = raw.trim_start_matches('/');
-            let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some(raw) = target_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "/")
+        {
+            let segments: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
             if let Some(ino) = self.resolve_cached_path(&segments) {
-                let mut invalidated = 0usize;
+                let mut invalidated_inos = Vec::new();
                 let mut course_id_to_clear = None;
-                let mut nodes = self.nodes.write();
-                let mut queue = VecDeque::new();
-                queue.push_back(ino);
-                while let Some(cur) = queue.pop_front() {
-                    if let Some(node) = nodes.get_mut(&cur) {
-                        node.loaded_at = None;
-                        if let NodeKind::LazyGradesFile { fetched_at, .. } = &mut node.kind {
-                            *fetched_at = None;
-                        }
-                        if course_id_to_clear.is_none() {
-                            course_id_to_clear = node_course_id(&node.kind).map(ToOwned::to_owned);
-                        }
-                        invalidated += 1;
-                        for ch in &node.children {
-                            queue.push_back(ch.ino);
+                {
+                    let mut nodes = self.nodes.write();
+                    let mut queue = VecDeque::new();
+                    queue.push_back(ino);
+                    while let Some(cur) = queue.pop_front() {
+                        if let Some(node) = nodes.get_mut(&cur) {
+                            node.loaded_at = None;
+                            if let NodeKind::LazyGradesFile { fetched_at, .. } = &mut node.kind {
+                                *fetched_at = None;
+                            }
+                            if course_id_to_clear.is_none() {
+                                course_id_to_clear =
+                                    node_course_id(&node.kind).map(ToOwned::to_owned);
+                            }
+                            invalidated_inos.push(cur);
+                            for ch in &node.children {
+                                queue.push_back(ch.ino);
+                            }
                         }
                     }
                 }
-                drop(nodes);
                 if let Some(cid) = course_id_to_clear {
-                    self.cache.invalidate_course_metadata(&cid)?;
+                    self.source.invalidate_course(&cid)?;
                 } else {
-                    self.cache.invalidate_all_metadata()?;
+                    self.source.invalidate_all()?;
                 }
-                return Ok(invalidated);
+                for inv in &invalidated_inos {
+                    self.notify_inval(*inv);
+                }
+                return Ok(invalidated_inos.len());
             }
         }
 
-        // Full refresh.
-        let mut nodes = self.nodes.write();
-        let count = nodes.len();
-        for node in nodes.values_mut() {
-            node.loaded_at = None;
-            if let NodeKind::LazyGradesFile { fetched_at, .. } = &mut node.kind {
-                *fetched_at = None;
+        let inos: Vec<u64> = {
+            let mut nodes = self.nodes.write();
+            let mut list = Vec::with_capacity(nodes.len());
+            for (&ino, node) in nodes.iter_mut() {
+                node.loaded_at = None;
+                if let NodeKind::LazyGradesFile { fetched_at, .. } = &mut node.kind {
+                    *fetched_at = None;
+                }
+                list.push(ino);
             }
+            list
+        };
+        self.source.invalidate_all()?;
+        for ino in &inos {
+            self.notify_inval(*ino);
         }
-        drop(nodes);
-        self.cache.invalidate_all_metadata()?;
-        Ok(count)
+        Ok(inos.len())
     }
 
     fn resolve_cached_path(&self, segments: &[&str]) -> Option<u64> {
@@ -763,30 +810,13 @@ impl Vfs {
         Some(cur)
     }
 
-    // ---- Loaders ----
+    // ---- Tree builders ----
 
     async fn fetch_enrollments(&self) -> anyhow::Result<Vec<Course>> {
-        let key = "enrollments";
-        let ttl = self.config.current_term_ttl_secs;
-        let courses = if let Some(cached) = self.cache.get_json::<Vec<Course>>(key, ttl) {
-            cached
-        } else {
-            match self.bb.enrollments().await {
-                Ok(fresh) => {
-                    self.cache.put_json(key, &fresh);
-                    fresh
-                }
-                Err(e) => {
-                    if let Some(stale) = self.cache.get_json_stale::<Vec<Course>>(key) {
-                        log::warn!("enrollments fetch failed ({e}); serving stale cache");
-                        stale
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        };
-
+        let courses = self
+            .source
+            .enrollments(self.config.current_term_ttl_secs)
+            .await?;
         let mut idx = self.courses_index.write();
         idx.clear();
         for c in &courses {
@@ -809,7 +839,7 @@ impl Vfs {
 
         if let Some(latest) = Self::latest_term_dir(&courses) {
             let target = format!("{}/{}", self.i18n.dir_terms(), latest);
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 "current".to_string(),
                 ROOT_INO,
                 NodeKind::CurrentSymlink { target },
@@ -818,11 +848,11 @@ impl Vfs {
             children.push(DirChild {
                 name: self.i18n.dir_current().to_string(),
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
 
-        let (terms_ino, terms_ft) = self.upsert_node(
+        let (ino, file_type) = self.upsert_node(
             "terms".to_string(),
             ROOT_INO,
             NodeKind::TermsDir,
@@ -830,8 +860,8 @@ impl Vfs {
         );
         children.push(DirChild {
             name: self.i18n.dir_terms().to_string(),
-            ino: terms_ino,
-            file_type: terms_ft,
+            ino,
+            file_type,
         });
 
         Ok(children)
@@ -855,13 +885,12 @@ impl Vfs {
                 has_uncategorized = true;
             }
         }
-
         term_dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut children = Vec::new();
         for (td, _) in term_dirs {
             let is_current = latest.as_deref() == Some(td.as_str());
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 format!("term:{td}"),
                 terms_ino,
                 NodeKind::TermDir {
@@ -873,12 +902,12 @@ impl Vfs {
             children.push(DirChild {
                 name: td,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
 
         if has_uncategorized {
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 "term:__uncategorized__".to_string(),
                 terms_ino,
                 NodeKind::TermDir {
@@ -890,7 +919,7 @@ impl Vfs {
             children.push(DirChild {
                 name: self.i18n.dir_uncategorized().to_string(),
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
 
@@ -917,7 +946,7 @@ impl Vfs {
         let mut children = Vec::new();
         for c in matching {
             let name = deduplicate_name(sanitize_filename(&c.title), false, &mut used);
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 format!("course:{}", c.id),
                 parent_ino,
                 NodeKind::CourseDir {
@@ -929,7 +958,7 @@ impl Vfs {
             children.push(DirChild {
                 name,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
         Ok(children)
@@ -941,101 +970,54 @@ impl Vfs {
         course_id: &str,
         is_current: bool,
     ) -> Vec<DirChild> {
-        let mut children = Vec::new();
+        let sections: Vec<(String, String, NodeKind)> = vec![
+            (
+                self.i18n.dir_contents().to_string(),
+                format!("course:{course_id}:contents"),
+                NodeKind::ContentsRoot {
+                    course_id: course_id.to_string(),
+                    is_current,
+                },
+            ),
+            (
+                self.i18n.dir_assignments().to_string(),
+                format!("course:{course_id}:assignments"),
+                NodeKind::AssignmentsDir {
+                    course_id: course_id.to_string(),
+                    is_current,
+                },
+            ),
+            (
+                self.i18n.dir_announcements().to_string(),
+                format!("course:{course_id}:announcements"),
+                NodeKind::AnnouncementsDir {
+                    course_id: course_id.to_string(),
+                    is_current,
+                },
+            ),
+            (
+                self.i18n.file_grades().to_string(),
+                format!("course:{course_id}:grades"),
+                NodeKind::LazyGradesFile {
+                    course_id: course_id.to_string(),
+                    is_current,
+                    cached: None,
+                    fetched_at: None,
+                },
+            ),
+        ];
 
-        let (c_ino, c_ft) = self.upsert_node(
-            format!("course:{course_id}:contents"),
-            parent_ino,
-            NodeKind::ContentsRoot {
-                course_id: course_id.to_string(),
-                is_current,
-            },
-            self.mount_time,
-        );
-        children.push(DirChild {
-            name: self.i18n.dir_contents().to_string(),
-            ino: c_ino,
-            file_type: c_ft,
-        });
-
-        let (a_ino, a_ft) = self.upsert_node(
-            format!("course:{course_id}:assignments"),
-            parent_ino,
-            NodeKind::AssignmentsDir {
-                course_id: course_id.to_string(),
-                is_current,
-            },
-            self.mount_time,
-        );
-        children.push(DirChild {
-            name: self.i18n.dir_assignments().to_string(),
-            ino: a_ino,
-            file_type: a_ft,
-        });
-
-        let (n_ino, n_ft) = self.upsert_node(
-            format!("course:{course_id}:announcements"),
-            parent_ino,
-            NodeKind::AnnouncementsDir {
-                course_id: course_id.to_string(),
-                is_current,
-            },
-            self.mount_time,
-        );
-        children.push(DirChild {
-            name: self.i18n.dir_announcements().to_string(),
-            ino: n_ino,
-            file_type: n_ft,
-        });
-
-        let (g_ino, g_ft) = self.upsert_node(
-            format!("course:{course_id}:grades"),
-            parent_ino,
-            NodeKind::LazyGradesFile {
-                course_id: course_id.to_string(),
-                is_current,
-                cached: None,
-                fetched_at: None,
-            },
-            self.mount_time,
-        );
-        children.push(DirChild {
-            name: self.i18n.file_grades().to_string(),
-            ino: g_ino,
-            file_type: g_ft,
-        });
-
-        children
-    }
-
-    async fn fetch_contents_cached(
-        &self,
-        course_id: &str,
-        parent_id: Option<&str>,
-        is_current: bool,
-    ) -> anyhow::Result<Vec<CourseContent>> {
-        let key = format!(
-            "contents:{course_id}:{}",
-            parent_id.unwrap_or("root")
-        );
-        let ttl = self.ttl_for(is_current).as_secs();
-        if let Some(cached) = self.cache.get_json::<Vec<CourseContent>>(&key, ttl) {
-            return Ok(cached);
-        }
-        match self.bb.contents(course_id, parent_id).await {
-            Ok(fresh) => {
-                self.cache.put_json(&key, &fresh);
-                Ok(fresh)
-            }
-            Err(e) => {
-                if let Some(stale) = self.cache.get_json_stale::<Vec<CourseContent>>(&key) {
-                    log::warn!("contents fetch failed for {course_id}: {e}; serving stale cache");
-                    Ok(stale)
-                } else {
-                    Err(e)
+        sections
+            .into_iter()
+            .map(|(name, key, kind)| {
+                let (ino, file_type) = self.upsert_node(key, parent_ino, kind, self.mount_time);
+                DirChild {
+                    name,
+                    ino,
+                    file_type,
                 }
-            }
-        }
+            })
+            .collect()
     }
 
     async fn load_content_folder(
@@ -1047,29 +1029,28 @@ impl Vfs {
         is_current: bool,
         folder_readme: Option<Vec<u8>>,
     ) -> anyhow::Result<Vec<DirChild>> {
-        let items = self
-            .fetch_contents_cached(course_id, parent_id, is_current)
-            .await?;
+        let ttl = self.ttl_for(is_current).as_secs();
+        let items = self.source.contents(course_id, parent_id, ttl).await?;
 
-        let has_assignment = items.iter().any(|i| i.kind == ContentKind::Assignment);
-        let assignment_names: HashMap<String, String> = if has_assignment {
-            self.fetch_course_assignments(course_id, is_current)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| (a.content.id, a.canonical_name))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let assignment_names: HashMap<String, String> =
+            if items.iter().any(|i| i.kind == ContentKind::Assignment) {
+                self.source
+                    .course_assignments(course_id, ttl)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| (a.content.id, a.canonical_name))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
 
         let mut children = Vec::new();
         let mut used = HashMap::new();
 
         if let Some(readme) = folder_readme {
-            let rname = self.i18n.file_readme().to_string();
-            let _ = deduplicate_name(rname.clone(), true, &mut used);
-            let (ino, ft) = self.upsert_node(
+            let rname = deduplicate_name(self.i18n.file_readme().to_string(), true, &mut used);
+            let (ino, file_type) = self.upsert_node(
                 format!(
                     "course:{course_id}:folder_readme:{}",
                     parent_id.unwrap_or("root")
@@ -1083,7 +1064,7 @@ impl Vfs {
             children.push(DirChild {
                 name: rname,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
 
@@ -1096,34 +1077,31 @@ impl Vfs {
                 .map(|dt| UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64))
                 .unwrap_or(self.mount_time);
 
-            if item.kind == ContentKind::Assignment {
-                if let Some(canonical) = assignment_names.get(&item.id) {
-                    let prefix = "../".repeat(depth);
-                    let target = format!("{prefix}{}/{canonical}", self.i18n.dir_assignments());
-                    let (ino, ft) = self.upsert_node(
-                        format!("course:{course_id}:content_assign_link:{}", item.id),
-                        parent_ino,
-                        NodeKind::Symlink { target },
-                        mtime,
-                    );
-                    children.push(DirChild {
-                        name,
-                        ino,
-                        file_type: ft,
-                    });
-                    continue;
-                }
+            if item.kind == ContentKind::Assignment
+                && let Some(canonical) = assignment_names.get(&item.id)
+            {
+                let prefix = "../".repeat(depth);
+                let target = format!("{prefix}{}/{canonical}", self.i18n.dir_assignments());
+                let (ino, file_type) = self.upsert_node(
+                    format!("course:{course_id}:content_assign_link:{}", item.id),
+                    parent_ino,
+                    NodeKind::Symlink { target },
+                    mtime,
+                );
+                children.push(DirChild {
+                    name,
+                    ino,
+                    file_type,
+                });
+                continue;
             }
 
-            if item.kind.is_container() {
-                let readme = if item.has_readme_info() {
-                    Some(render_content_readme(&item, self.i18n).into_bytes())
-                } else {
-                    None
-                };
-                let (ino, ft) = self.upsert_node(
+            let (key, kind) = if item.kind.is_container() {
+                let readme = item
+                    .has_readme_info()
+                    .then(|| render_content_readme(&item, self.i18n).into_bytes());
+                (
                     format!("course:{course_id}:folder:{}", item.id),
-                    parent_ino,
                     NodeKind::ContentFolder {
                         course_id: course_id.to_string(),
                         content_id: item.id,
@@ -1131,32 +1109,26 @@ impl Vfs {
                         is_current,
                         readme,
                     },
-                    mtime,
-                );
-                children.push(DirChild {
-                    name,
-                    ino,
-                    file_type: ft,
-                });
+                )
             } else {
-                // Non-flattening: every item keeps its own ordered directory (`01-Title/`).
-                let (ino, ft) = self.upsert_node(
+                // Non-flattening: preserve teacher item title as an ordered directory (`01-Title/`).
+                (
                     format!("course:{course_id}:item:{}", item.id),
-                    parent_ino,
                     NodeKind::ContentItemDir {
                         course_id: course_id.to_string(),
                         content_id: item.id.clone(),
                         is_current,
                         item,
                     },
-                    mtime,
-                );
-                children.push(DirChild {
-                    name,
-                    ino,
-                    file_type: ft,
-                });
-            }
+                )
+            };
+
+            let (ino, file_type) = self.upsert_node(key, parent_ino, kind, mtime);
+            children.push(DirChild {
+                name,
+                ino,
+                file_type,
+            });
         }
 
         Ok(children)
@@ -1181,7 +1153,7 @@ impl Vfs {
         if item.has_readme_info() || files.is_empty() {
             let md = render_content_readme(item, self.i18n).into_bytes();
             let rname = deduplicate_name(self.i18n.file_readme().to_string(), true, &mut used);
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 format!("course:{course_id}:item_readme:{content_id}"),
                 parent_ino,
                 NodeKind::VirtualFile {
@@ -1192,21 +1164,54 @@ impl Vfs {
             children.push(DirChild {
                 name: rname,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
 
-        let head_ttl = self.ttl_for(is_current).as_secs();
-        let resolved = self.resolve_files_metadata(&files, head_ttl).await;
+        let ttl = self.ttl_for(is_current).as_secs();
+        self.append_remote_files(
+            &mut children,
+            &mut used,
+            parent_ino,
+            &format!("course:{course_id}:item_file:{content_id}"),
+            &files,
+            ttl,
+            mtime,
+        )
+        .await;
 
-        for (idx, (file, size_opt, head_mtime)) in resolved.into_iter().enumerate() {
-            let fname = deduplicate_name(sanitize_filename(&file.name), true, &mut used);
+        children
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_remote_files(
+        &self,
+        children: &mut Vec<DirChild>,
+        used: &mut HashMap<String, usize>,
+        parent_ino: u64,
+        key_prefix: &str,
+        files: &[ContentFile],
+        ttl_secs: u64,
+        fallback_mtime: SystemTime,
+    ) {
+        let futs = files.iter().map(|f| {
+            let f = f.clone();
+            async move {
+                if let Some(sz) = f.size {
+                    return (f, Some(sz), None);
+                }
+                let head = self.source.resolve_head(&f.url, ttl_secs).await;
+                (f, head.size, head.mtime)
+            }
+        });
+        for (idx, (file, size_opt, head_mtime)) in join_all(futs).await.into_iter().enumerate() {
+            let fname = deduplicate_name(sanitize_filename(&file.name), true, used);
             let f_mtime = head_mtime
                 .filter(|&ts| ts > 0)
                 .map(|ts| UNIX_EPOCH + Duration::from_secs(ts as u64))
-                .unwrap_or(mtime);
-            let (ino, ft) = self.upsert_node(
-                format!("course:{course_id}:item_file:{content_id}:{idx}"),
+                .unwrap_or(fallback_mtime);
+            let (ino, file_type) = self.upsert_node(
+                format!("{key_prefix}:{idx}"),
                 parent_ino,
                 NodeKind::RemoteFile {
                     url: file.url,
@@ -1218,102 +1223,9 @@ impl Vfs {
             children.push(DirChild {
                 name: fname,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
-
-        children
-    }
-
-    async fn resolve_files_metadata(
-        &self,
-        files: &[ContentFile],
-        ttl_secs: u64,
-    ) -> Vec<(ContentFile, Option<u64>, Option<i64>)> {
-        let futs = files.iter().map(|f| {
-            let f = f.clone();
-            async move {
-                if let Some(sz) = f.size {
-                    return (f, Some(sz), None);
-                }
-                let head = self.cache.resolve_head(&self.bb, &f.url, ttl_secs).await;
-                (f, head.size, head.mtime)
-            }
-        });
-        join_all(futs).await
-    }
-
-    async fn fetch_course_assignments(
-        &self,
-        course_id: &str,
-        is_current: bool,
-    ) -> anyhow::Result<Vec<IndexedAssignment>> {
-        let cache_key = format!("assignments:{course_id}");
-        let ttl = self.ttl_for(is_current).as_secs();
-        if let Some(cached) = self.cache.get_json::<Vec<IndexedAssignment>>(&cache_key, ttl) {
-            return Ok(cached);
-        }
-
-        let lock = self.assignment_index_lock(course_id);
-        let _guard = lock.lock().await;
-
-        if let Some(cached) = self.cache.get_json::<Vec<IndexedAssignment>>(&cache_key, ttl) {
-            return Ok(cached);
-        }
-
-        // BFS through the course content tree (using cached folders where available).
-        let mut assignments = Vec::new();
-        let mut visited_folders = HashSet::new();
-        let mut queue: VecDeque<Option<String>> = VecDeque::new();
-        queue.push_back(None);
-
-        while let Some(folder_id) = queue.pop_front() {
-            let items = match self
-                .fetch_contents_cached(course_id, folder_id.as_deref(), is_current)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    log::debug!(
-                        "assignment crawl skipped folder {:?} in {course_id}: {e}",
-                        folder_id
-                    );
-                    continue;
-                }
-            };
-            for item in items {
-                if item.kind == ContentKind::Assignment {
-                    assignments.push(item);
-                } else if item.kind.is_container() && visited_folders.insert(item.id.clone()) {
-                    queue.push_back(Some(item.id));
-                }
-            }
-        }
-
-        assignments.sort_by(|a, b| match (a.due_date, b.due_date) {
-            (Some(la), Some(lb)) if la != lb => la.cmp(&lb),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            _ => a.position.cmp(&b.position).then_with(|| a.title.cmp(&b.title)),
-        });
-
-        let total = assignments.len();
-        let mut used = HashMap::new();
-        let indexed: Vec<IndexedAssignment> = assignments
-            .into_iter()
-            .enumerate()
-            .map(|(idx, content)| {
-                let ordered = format_ordered_name(idx + 1, total, &content.title);
-                let canonical_name = deduplicate_name(ordered, false, &mut used);
-                IndexedAssignment {
-                    canonical_name,
-                    content,
-                }
-            })
-            .collect();
-
-        self.cache.put_json(&cache_key, &indexed);
-        Ok(indexed)
     }
 
     async fn load_assignments_dir(
@@ -1322,57 +1234,34 @@ impl Vfs {
         course_id: &str,
         is_current: bool,
     ) -> anyhow::Result<Vec<DirChild>> {
-        let indexed = self.fetch_course_assignments(course_id, is_current).await?;
-        let mut children = Vec::new();
-        for entry in indexed {
-            let mtime = entry
-                .content
-                .modified
-                .map(|dt| UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64))
-                .unwrap_or(self.mount_time);
-            let (ino, ft) = self.upsert_node(
-                format!("course:{course_id}:assignment:{}", entry.content.id),
-                parent_ino,
-                NodeKind::AssignmentDir {
-                    course_id: course_id.to_string(),
-                    content_id: entry.content.id.clone(),
-                    is_current,
-                    item: entry.content,
-                },
-                mtime,
-            );
-            children.push(DirChild {
-                name: entry.canonical_name,
-                ino,
-                file_type: ft,
-            });
-        }
-        Ok(children)
-    }
-
-    async fn fetch_grades_cached(
-        &self,
-        course_id: &str,
-        is_current: bool,
-    ) -> anyhow::Result<CourseGrade> {
-        let key = format!("grades:{course_id}");
         let ttl = self.ttl_for(is_current).as_secs();
-        if let Some(cached) = self.cache.get_json::<CourseGrade>(&key, ttl) {
-            return Ok(cached);
-        }
-        match self.bb.course_grade(course_id).await {
-            Ok(fresh) => {
-                self.cache.put_json(&key, &fresh);
-                Ok(fresh)
-            }
-            Err(e) => {
-                if let Some(stale) = self.cache.get_json_stale::<CourseGrade>(&key) {
-                    Ok(stale)
-                } else {
-                    Err(e)
+        let indexed = self.source.course_assignments(course_id, ttl).await?;
+        Ok(indexed
+            .into_iter()
+            .map(|entry| {
+                let mtime = entry
+                    .content
+                    .modified
+                    .map(|dt| UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64))
+                    .unwrap_or(self.mount_time);
+                let (ino, file_type) = self.upsert_node(
+                    format!("course:{course_id}:assignment:{}", entry.content.id),
+                    parent_ino,
+                    NodeKind::AssignmentDir {
+                        course_id: course_id.to_string(),
+                        content_id: entry.content.id.clone(),
+                        is_current,
+                        item: entry.content,
+                    },
+                    mtime,
+                );
+                DirChild {
+                    name: entry.canonical_name,
+                    ino,
+                    file_type,
                 }
-            }
-        }
+            })
+            .collect())
     }
 
     async fn populate_grades_file(
@@ -1381,7 +1270,8 @@ impl Vfs {
         course_id: &str,
         is_current: bool,
     ) -> anyhow::Result<Arc<Vec<u8>>> {
-        let grades = self.fetch_grades_cached(course_id, is_current).await?;
+        let ttl = self.ttl_for(is_current).as_secs();
+        let grades = self.source.course_grade(course_id, ttl).await?;
         let course = self
             .courses_index
             .read()
@@ -1397,19 +1287,18 @@ impl Vfs {
                 term_name: None,
                 term_dir_name: None,
                 term_sort_key: 0,
-                role: crate::models::CourseRole::Student,
+                role: CourseRole::Student,
                 is_available: true,
             });
         let md = Arc::new(render_grades(&course, &grades, self.i18n).into_bytes());
         let mut nodes = self.nodes.write();
-        if let Some(n) = nodes.get_mut(&ino) {
-            if let NodeKind::LazyGradesFile {
+        if let Some(n) = nodes.get_mut(&ino)
+            && let NodeKind::LazyGradesFile {
                 cached, fetched_at, ..
             } = &mut n.kind
-            {
-                *cached = Some(md.clone());
-                *fetched_at = Some(Instant::now());
-            }
+        {
+            *cached = Some(md.clone());
+            *fetched_at = Some(Instant::now());
         }
         Ok(md)
     }
@@ -1422,8 +1311,10 @@ impl Vfs {
         item: &CourseContent,
         is_current: bool,
     ) -> Vec<DirChild> {
+        let ttl = self.ttl_for(is_current).as_secs();
         let grade_match: Option<GradeItem> = self
-            .fetch_grades_cached(course_id, is_current)
+            .source
+            .course_grade(course_id, ttl)
             .await
             .ok()
             .and_then(|cg| {
@@ -1447,57 +1338,47 @@ impl Vfs {
             .map(|dt| UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64))
             .unwrap_or(self.mount_time);
 
-        let mut children = Vec::new();
+        let entries = vec![
+            (
+                self.i18n.file_info().to_string(),
+                format!("course:{course_id}:assignment_info:{content_id}"),
+                NodeKind::VirtualFile {
+                    content: Arc::new(info_md),
+                },
+            ),
+            (
+                self.i18n.dir_attachments().to_string(),
+                format!("course:{course_id}:assignment_atts:{content_id}"),
+                NodeKind::AssignmentAttachmentsDir {
+                    course_id: course_id.to_string(),
+                    content_id: content_id.to_string(),
+                    is_current,
+                    item: item.clone(),
+                },
+            ),
+            (
+                self.i18n.dir_submissions().to_string(),
+                format!("course:{course_id}:assignment_subs:{content_id}"),
+                NodeKind::AssignmentSubmissionsDir {
+                    course_id: course_id.to_string(),
+                    content_id: content_id.to_string(),
+                    column_id,
+                    is_current,
+                },
+            ),
+        ];
 
-        let (info_ino, info_ft) = self.upsert_node(
-            format!("course:{course_id}:assignment_info:{content_id}"),
-            parent_ino,
-            NodeKind::VirtualFile {
-                content: Arc::new(info_md),
-            },
-            mtime,
-        );
-        children.push(DirChild {
-            name: self.i18n.file_info().to_string(),
-            ino: info_ino,
-            file_type: info_ft,
-        });
-
-        let (att_ino, att_ft) = self.upsert_node(
-            format!("course:{course_id}:assignment_atts:{content_id}"),
-            parent_ino,
-            NodeKind::AssignmentAttachmentsDir {
-                course_id: course_id.to_string(),
-                content_id: content_id.to_string(),
-                is_current,
-                item: item.clone(),
-            },
-            mtime,
-        );
-        children.push(DirChild {
-            name: self.i18n.dir_attachments().to_string(),
-            ino: att_ino,
-            file_type: att_ft,
-        });
-
-        let (sub_ino, sub_ft) = self.upsert_node(
-            format!("course:{course_id}:assignment_subs:{content_id}"),
-            parent_ino,
-            NodeKind::AssignmentSubmissionsDir {
-                course_id: course_id.to_string(),
-                content_id: content_id.to_string(),
-                column_id,
-                is_current,
-            },
-            mtime,
-        );
-        children.push(DirChild {
-            name: self.i18n.dir_submissions().to_string(),
-            ino: sub_ino,
-            file_type: sub_ft,
-        });
-
-        children
+        entries
+            .into_iter()
+            .map(|(name, key, kind)| {
+                let (ino, file_type) = self.upsert_node(key, parent_ino, kind, mtime);
+                DirChild {
+                    name,
+                    ino,
+                    file_type,
+                }
+            })
+            .collect()
     }
 
     async fn load_assignment_attachments(
@@ -1511,52 +1392,31 @@ impl Vfs {
         let mut files = item.all_files();
         let mut seen: HashSet<String> = files.iter().map(|f| f.url.clone()).collect();
 
-        // Also check the legacy uploadAssignment page for any teacher attachments not in listContent.
-        let cache_key = format!("upload_atts:{course_id}:{content_id}");
         let ttl = self.ttl_for(is_current).as_secs();
-        let extra = if let Some(cached) = self.cache.get_json::<Vec<ContentFile>>(&cache_key, ttl) {
-            cached
-        } else {
-            match self.bb.assignment_upload_attachments(course_id, content_id).await {
-                Ok(v) => {
-                    self.cache.put_json(&cache_key, &v);
-                    v
+        if let Ok(extra) = self
+            .source
+            .assignment_upload_attachments(course_id, content_id, ttl)
+            .await
+        {
+            for att in extra {
+                if seen.insert(att.url.clone()) {
+                    files.push(att);
                 }
-                Err(_) => self.cache.get_json_stale(&cache_key).unwrap_or_default(),
-            }
-        };
-
-        for att in extra {
-            if seen.insert(att.url.clone()) {
-                files.push(att);
             }
         }
 
-        let resolved = self.resolve_files_metadata(&files, ttl).await;
-        let mut used = HashMap::new();
         let mut children = Vec::new();
-        for (idx, (file, size_opt, head_mtime)) in resolved.into_iter().enumerate() {
-            let fname = deduplicate_name(sanitize_filename(&file.name), true, &mut used);
-            let f_mtime = head_mtime
-                .filter(|&ts| ts > 0)
-                .map(|ts| UNIX_EPOCH + Duration::from_secs(ts as u64))
-                .unwrap_or(self.mount_time);
-            let (ino, ft) = self.upsert_node(
-                format!("course:{course_id}:assignment_att_file:{content_id}:{idx}"),
-                parent_ino,
-                NodeKind::RemoteFile {
-                    url: file.url,
-                    size: size_opt,
-                    size_known: size_opt.is_some(),
-                },
-                f_mtime,
-            );
-            children.push(DirChild {
-                name: fname,
-                ino,
-                file_type: ft,
-            });
-        }
+        let mut used = HashMap::new();
+        self.append_remote_files(
+            &mut children,
+            &mut used,
+            parent_ino,
+            &format!("course:{course_id}:assignment_att_file:{content_id}"),
+            &files,
+            ttl,
+            self.mount_time,
+        )
+        .await;
         children
     }
 
@@ -1571,39 +1431,20 @@ impl Vfs {
         let Some(col_id) = column_id else {
             return Ok(Vec::new());
         };
-        let cache_key = format!("attempts:{course_id}:{content_id}:{col_id}");
         let ttl = self.ttl_for(is_current).as_secs();
-        let attempts = if let Some(cached) =
-            self.cache.get_json::<Vec<AssignmentAttempt>>(&cache_key, ttl)
-        {
-            cached
-        } else {
-            match self
-                .bb
-                .assignment_attempts(course_id, content_id, col_id)
-                .await
-            {
-                Ok(fresh) => {
-                    self.cache.put_json(&cache_key, &fresh);
-                    fresh
-                }
-                Err(e) => {
-                    if let Some(stale) = self.cache.get_json_stale(&cache_key) {
-                        stale
-                    } else {
-                        log::debug!("attempts load failed: {e}");
-                        Vec::new()
-                    }
-                }
-            }
-        };
+        let attempts = self
+            .source
+            .assignment_attempts(course_id, content_id, col_id, ttl)
+            .await
+            .unwrap_or_default();
 
         let mut used = HashMap::new();
         let mut children = Vec::new();
         for (idx, attempt) in attempts.into_iter().enumerate() {
             let date_prefix = attempt.submitted_at.map(format_local_date);
             let dir_name = deduplicate_name(
-                self.i18n.format_attempt_dir(idx + 1, date_prefix.as_deref()),
+                self.i18n
+                    .format_attempt_dir(idx + 1, date_prefix.as_deref()),
                 false,
                 &mut used,
             );
@@ -1611,7 +1452,7 @@ impl Vfs {
                 .submitted_at
                 .map(|dt| UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64))
                 .unwrap_or(self.mount_time);
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 format!("course:{course_id}:attempt:{content_id}:{}", attempt.id),
                 parent_ino,
                 NodeKind::AssignmentAttemptDir {
@@ -1624,7 +1465,7 @@ impl Vfs {
             children.push(DirChild {
                 name: dir_name,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
         Ok(children)
@@ -1660,11 +1501,9 @@ impl Vfs {
             file_type: fb_ft,
         });
 
-        let single_file_size = if attempt.files.len() == 1 {
-            attempt.submission_size
-        } else {
-            None
-        };
+        let single_file_size = (attempt.files.len() == 1)
+            .then_some(attempt.submission_size)
+            .flatten();
         let files: Vec<ContentFile> = attempt
             .files
             .iter()
@@ -1676,30 +1515,16 @@ impl Vfs {
             })
             .collect();
         let ttl = self.ttl_for(is_current).as_secs();
-        let resolved = self.resolve_files_metadata(&files, ttl).await;
-
-        for (idx, (file, size_opt, head_mtime)) in resolved.into_iter().enumerate() {
-            let fname = deduplicate_name(sanitize_filename(&file.name), true, &mut used);
-            let f_mtime = head_mtime
-                .filter(|&ts| ts > 0)
-                .map(|ts| UNIX_EPOCH + Duration::from_secs(ts as u64))
-                .unwrap_or(mtime);
-            let (ino, ft) = self.upsert_node(
-                format!("course:{course_id}:attempt_file:{}:{idx}", attempt.id),
-                parent_ino,
-                NodeKind::RemoteFile {
-                    url: file.url,
-                    size: size_opt,
-                    size_known: size_opt.is_some(),
-                },
-                f_mtime,
-            );
-            children.push(DirChild {
-                name: fname,
-                ino,
-                file_type: ft,
-            });
-        }
+        self.append_remote_files(
+            &mut children,
+            &mut used,
+            parent_ino,
+            &format!("course:{course_id}:attempt_file:{}", attempt.id),
+            &files,
+            ttl,
+            mtime,
+        )
+        .await;
         children
     }
 
@@ -1709,36 +1534,18 @@ impl Vfs {
         course_id: &str,
         is_current: bool,
     ) -> anyhow::Result<Vec<DirChild>> {
-        let key = format!("announcements:{course_id}");
         let ttl = self.ttl_for(is_current).as_secs();
-        let anns = if let Some(cached) = self.cache.get_json::<Vec<Announcement>>(&key, ttl) {
-            cached
-        } else {
-            match self.bb.announcements(course_id).await {
-                Ok(fresh) => {
-                    self.cache.put_json(&key, &fresh);
-                    fresh
-                }
-                Err(e) => {
-                    if let Some(stale) = self.cache.get_json_stale::<Vec<Announcement>>(&key) {
-                        stale
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        };
+        let anns = self.source.announcements(course_id, ttl).await?;
 
         let mut used = HashMap::new();
         let mut children = Vec::new();
         for ann in anns {
             let date_str = format_local_date(ann.created);
-            let clean_title = sanitize_filename(&ann.title);
-            let base = format!("{date_str}_{clean_title}.md");
+            let base = format!("{date_str}_{}.md", sanitize_filename(&ann.title));
             let fname = deduplicate_name(base, true, &mut used);
             let md = render_announcement(&ann, self.i18n).into_bytes();
             let mtime = UNIX_EPOCH + Duration::from_secs(ann.created.timestamp().max(0) as u64);
-            let (ino, ft) = self.upsert_node(
+            let (ino, file_type) = self.upsert_node(
                 format!("course:{course_id}:ann:{}", ann.id),
                 parent_ino,
                 NodeKind::VirtualFile {
@@ -1749,20 +1556,11 @@ impl Vfs {
             children.push(DirChild {
                 name: fname,
                 ino,
-                file_type: ft,
+                file_type,
             });
         }
         Ok(children)
     }
-}
-
-pub enum OpenFileBacking {
-    Memory(Arc<Vec<u8>>),
-    DiskFile {
-        path: PathBuf,
-        size: u64,
-        direct_io: bool,
-    },
 }
 
 fn node_course_id(kind: &NodeKind) -> Option<&str> {
@@ -1779,5 +1577,416 @@ fn node_course_id(kind: &NodeKind) -> Option<&str> {
         | NodeKind::AnnouncementsDir { course_id, .. }
         | NodeKind::LazyGradesFile { course_id, .. } => Some(course_id.as_str()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blackboard::RemoteFileHead;
+    use crate::i18n::Locale;
+    use crate::models::{Announcement, AssignmentSubmittedFile, CourseGrade, GradeColumn};
+    use crate::repo::IndexedAssignment;
+    use chrono::TimeZone as _;
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockSource {
+        enrollments_calls: AtomicUsize,
+    }
+
+    impl MockSource {
+        fn new() -> Self {
+            Self {
+                enrollments_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BlackboardSource for MockSource {
+        fn enrollments(&self, _ttl: u64) -> BoxFuture<'_, anyhow::Result<Vec<Course>>> {
+            self.enrollments_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(vec![
+                    Course {
+                        id: "_c1_1".into(),
+                        external_id: "c1".into(),
+                        name: "操作系统(26-27学年第1学期)".into(),
+                        title: "操作系统".into(),
+                        description: String::new(),
+                        term_id: Some("_t1_1".into()),
+                        term_name: Some("26-27学年第一学期".into()),
+                        term_dir_name: Some("2026-2027-1".into()),
+                        term_sort_key: 20261,
+                        role: CourseRole::Student,
+                        is_available: true,
+                    },
+                    Course {
+                        id: "_c2_1".into(),
+                        external_id: "c2".into(),
+                        name: "通用资源".into(),
+                        title: "通用资源".into(),
+                        description: String::new(),
+                        term_id: None,
+                        term_name: None,
+                        term_dir_name: None,
+                        term_sort_key: 0,
+                        role: CourseRole::Student,
+                        is_available: true,
+                    },
+                ])
+            })
+        }
+
+        fn contents<'a>(
+            &'a self,
+            _course_id: &'a str,
+            parent_id: Option<&'a str>,
+            _ttl: u64,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<CourseContent>>> {
+            Box::pin(async move {
+                Ok(match parent_id {
+                    None => vec![
+                        CourseContent {
+                            id: "_f1_1".into(),
+                            course_id: "_c1_1".into(),
+                            parent_id: None,
+                            title: "Slides".into(),
+                            handler: "resource/x-bb-folder".into(),
+                            kind: ContentKind::Folder,
+                            description: String::new(),
+                            body_html: String::new(),
+                            position: 0,
+                            due_date: None,
+                            possible_points: None,
+                            grade_column_id: None,
+                            attempt_limit: None,
+                            file: None,
+                            attachments: vec![],
+                            external_url: None,
+                            is_available: true,
+                            modified: None,
+                        },
+                        CourseContent {
+                            id: "_f2_1".into(),
+                            course_id: "_c1_1".into(),
+                            parent_id: None,
+                            title: "Homework".into(),
+                            handler: "resource/x-bb-folder".into(),
+                            kind: ContentKind::Folder,
+                            description: String::new(),
+                            body_html: String::new(),
+                            position: 1,
+                            due_date: None,
+                            possible_points: None,
+                            grade_column_id: None,
+                            attempt_limit: None,
+                            file: None,
+                            attachments: vec![],
+                            external_url: None,
+                            is_available: true,
+                            modified: None,
+                        },
+                    ],
+                    Some("_f1_1") => vec![CourseContent {
+                        id: "_i1_1".into(),
+                        course_id: "_c1_1".into(),
+                        parent_id: Some("_f1_1".into()),
+                        title: "Lecture 1".into(),
+                        handler: "resource/x-bb-document".into(),
+                        kind: ContentKind::Document,
+                        description: String::new(),
+                        body_html: "<p>&nbsp;</p>".into(),
+                        position: 0,
+                        due_date: None,
+                        possible_points: None,
+                        grade_column_id: None,
+                        attempt_limit: None,
+                        file: Some(ContentFile {
+                            name: "lec01.pdf".into(),
+                            mime_type: Some("application/pdf".into()),
+                            url: "https://course.pku.edu.cn/bbcswebdav/lec01.pdf".into(),
+                            size: None,
+                        }),
+                        attachments: vec![],
+                        external_url: None,
+                        is_available: true,
+                        modified: None,
+                    }],
+                    Some("_f2_1") => vec![CourseContent {
+                        id: "_a1_1".into(),
+                        course_id: "_c1_1".into(),
+                        parent_id: Some("_f2_1".into()),
+                        title: "HW1".into(),
+                        handler: "resource/x-bb-assignment".into(),
+                        kind: ContentKind::Assignment,
+                        description: String::new(),
+                        body_html: "<p>Submit PDF</p>".into(),
+                        position: 0,
+                        due_date: Some(
+                            chrono::Utc
+                                .with_ymd_and_hms(2026, 10, 1, 15, 59, 0)
+                                .unwrap(),
+                        ),
+                        possible_points: Some(10.0),
+                        grade_column_id: Some("_col1_1".into()),
+                        attempt_limit: Some(0),
+                        file: None,
+                        attachments: vec![],
+                        external_url: None,
+                        is_available: true,
+                        modified: None,
+                    }],
+                    _ => vec![],
+                })
+            })
+        }
+
+        fn course_assignments<'a>(
+            &'a self,
+            _course_id: &'a str,
+            _ttl: u64,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<IndexedAssignment>>> {
+            Box::pin(async {
+                Ok(vec![IndexedAssignment {
+                    canonical_name: "01-HW1".into(),
+                    content: CourseContent {
+                        id: "_a1_1".into(),
+                        course_id: "_c1_1".into(),
+                        parent_id: Some("_f2_1".into()),
+                        title: "HW1".into(),
+                        handler: "resource/x-bb-assignment".into(),
+                        kind: ContentKind::Assignment,
+                        description: String::new(),
+                        body_html: "<p>Submit PDF</p>".into(),
+                        position: 0,
+                        due_date: Some(
+                            chrono::Utc
+                                .with_ymd_and_hms(2026, 10, 1, 15, 59, 0)
+                                .unwrap(),
+                        ),
+                        possible_points: Some(10.0),
+                        grade_column_id: Some("_col1_1".into()),
+                        attempt_limit: Some(0),
+                        file: None,
+                        attachments: vec![],
+                        external_url: None,
+                        is_available: true,
+                        modified: None,
+                    },
+                }])
+            })
+        }
+
+        fn announcements<'a>(
+            &'a self,
+            _course_id: &'a str,
+            _ttl: u64,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<Announcement>>> {
+            Box::pin(async {
+                Ok(vec![Announcement {
+                    id: "_ann1_1".into(),
+                    course_id: "_c1_1".into(),
+                    title: "Welcome".into(),
+                    body_html: "<p>Hello class</p>".into(),
+                    created: chrono::Utc.with_ymd_and_hms(2026, 9, 10, 4, 0, 0).unwrap(),
+                    modified: None,
+                    position: 0,
+                }])
+            })
+        }
+
+        fn course_grade<'a>(
+            &'a self,
+            course_id: &'a str,
+            _ttl: u64,
+        ) -> BoxFuture<'a, anyhow::Result<CourseGrade>> {
+            let cid = course_id.to_string();
+            Box::pin(async move {
+                Ok(CourseGrade {
+                    course_id: cid,
+                    items: vec![GradeItem {
+                        column: GradeColumn {
+                            id: "_col1_1".into(),
+                            name: "HW1".into(),
+                            possible: 10.0,
+                            due_date: None,
+                            is_visible: true,
+                            calculation_type: None,
+                            content_id: Some("_a1_1".into()),
+                            grades_released: true,
+                        },
+                        score: Some(9.5),
+                        text: None,
+                        status: Some("Graded".into()),
+                        exempt: false,
+                    }],
+                    total: None,
+                    weighted_total: None,
+                })
+            })
+        }
+
+        fn assignment_upload_attachments<'a>(
+            &'a self,
+            _course_id: &'a str,
+            _content_id: &'a str,
+            _ttl: u64,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<ContentFile>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn assignment_attempts<'a>(
+            &'a self,
+            _course_id: &'a str,
+            _content_id: &'a str,
+            _column_id: &'a str,
+            _ttl: u64,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<AssignmentAttempt>>> {
+            Box::pin(async {
+                Ok(vec![AssignmentAttempt {
+                    id: "_att1_1".into(),
+                    label: "Attempt 1".into(),
+                    status: Some("Graded".into()),
+                    score: Some(9.5),
+                    submitted_at: Some(chrono::Utc.with_ymd_and_hms(2026, 9, 30, 8, 0, 0).unwrap()),
+                    submission_size: Some(123456),
+                    feedback_html: Some("<p>Good job</p>".into()),
+                    files: vec![AssignmentSubmittedFile {
+                        id: "_sf1".into(),
+                        name: "sol.pdf".into(),
+                        url: "https://course.pku.edu.cn/webapps/assignment/download?id=1".into(),
+                    }],
+                }])
+            })
+        }
+
+        fn resolve_head<'a>(&'a self, _url: &'a str, _ttl: u64) -> BoxFuture<'a, RemoteFileHead> {
+            Box::pin(async {
+                RemoteFileHead {
+                    size: Some(65536),
+                    mtime: None,
+                }
+            })
+        }
+
+        fn ensure_blob<'a>(
+            &'a self,
+            _url: &'a str,
+        ) -> BoxFuture<'a, anyhow::Result<(PathBuf, u64)>> {
+            Box::pin(async { anyhow::bail!("mock blob") })
+        }
+
+        fn invalidate_all(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn invalidate_course(&self, _course_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn cache_stats(&self) -> CacheStats {
+            CacheStats::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn full_vfs_layout_symlinks_and_i18n() {
+        let src = Arc::new(MockSource::new());
+        let vfs = Arc::new(Vfs::new(
+            src.clone(),
+            Config::default(),
+            I18n::new(Locale::En, false),
+        ));
+
+        // Root has Current symlink and Terms dir.
+        let root = vfs.list_dir(ROOT_INO).await.unwrap();
+        assert_eq!(root.len(), 2);
+        assert_eq!(root[0].name, "Current");
+        assert_eq!(
+            vfs.readlink(root[0].ino).await.as_deref(),
+            Some("Terms/2026-2027-1")
+        );
+
+        // macOS Finder noise returns None immediately.
+        assert!(vfs.lookup(ROOT_INO, ".DS_Store").await.unwrap().is_none());
+        assert!(vfs.lookup(ROOT_INO, "._foo").await.unwrap().is_none());
+
+        // Non-flattened item preserves title `01-Lecture 1/` without empty README.md.
+        let lec_ino = vfs
+            .resolve_path("/Terms/2026-2027-1/操作系统/Contents/01-Slides/01-Lecture 1")
+            .await
+            .unwrap()
+            .unwrap();
+        let lec_files = vfs.list_dir(lec_ino).await.unwrap();
+        assert_eq!(lec_files.len(), 1);
+        assert_eq!(lec_files[0].name, "lec01.pdf");
+        assert_eq!(vfs.getattr(lec_files[0].ino).await.unwrap().size, 65536);
+
+        // Assignment inside nested Contents folder is a relative symlink to Assignments/01-HW1.
+        let hw_link = vfs
+            .resolve_path("/Terms/2026-2027-1/操作系统/Contents/02-Homework/01-HW1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vfs.readlink(hw_link).await.as_deref(),
+            Some("../../Assignments/01-HW1")
+        );
+
+        // Canonical Assignments folder has INFO.md, Attachments/, Submissions/ with exact submission_size.
+        let sub_ino = vfs
+            .resolve_path("/Terms/2026-2027-1/操作系统/Assignments/01-HW1/Submissions/01-2026-09-30_Attempt_1/sol.pdf")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(vfs.getattr(sub_ino).await.unwrap().size, 123456);
+
+        // Grades.md renders score.
+        let grades_ino = vfs
+            .resolve_path("/Terms/2026-2027-1/操作系统/Grades.md")
+            .await
+            .unwrap()
+            .unwrap();
+        let OpenFileBacking::Memory(bytes) = vfs.open_file(grades_ino).await.unwrap() else {
+            panic!("expected virtual Grades.md");
+        };
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("9.5 / 10"));
+
+        // Chinese locale localizes folders and symlinks cleanly.
+        let vfs_zh = Arc::new(Vfs::new(
+            src,
+            Config::default(),
+            I18n::new(Locale::Zh, false),
+        ));
+        let zh_link = vfs_zh
+            .resolve_path("/学期/2026-2027-1/操作系统/课程内容/02-Homework/01-HW1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vfs_zh.readlink(zh_link).await.as_deref(),
+            Some("../../作业/01-HW1")
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_while_revalidate_returns_immediately_and_refreshes_in_background() {
+        let src = Arc::new(MockSource::new());
+        let cfg = Config {
+            current_term_ttl_secs: 0, // immediately stale after first load
+            ..Default::default()
+        };
+        let vfs = Arc::new(Vfs::new(src.clone(), cfg, I18n::new(Locale::En, false)));
+
+        let _ = vfs.list_dir(ROOT_INO).await.unwrap();
+        assert_eq!(src.enrollments_calls.load(Ordering::SeqCst), 1);
+
+        // Second call hits SWR: returns cached children immediately and spawns background refresh.
+        let children = vfs.list_dir(ROOT_INO).await.unwrap();
+        assert_eq!(children.len(), 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(src.enrollments_calls.load(Ordering::SeqCst) >= 2);
     }
 }

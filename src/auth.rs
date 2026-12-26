@@ -75,10 +75,10 @@ impl reqwest::cookie::CookieStore for PersistentCookieJar {
     fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
         let mut guard = self.store.write();
         for header in cookie_headers {
-            if let Ok(s) = header.to_str() {
-                if let Ok(raw) = RawCookie::parse(s.to_owned()) {
-                    let _ = guard.insert_raw(&raw, url);
-                }
+            if let Ok(s) = header.to_str()
+                && let Ok(raw) = RawCookie::parse(s.to_owned())
+            {
+                let _ = guard.insert_raw(&raw, url);
             }
         }
     }
@@ -99,8 +99,8 @@ impl reqwest::cookie::CookieStore for PersistentCookieJar {
 }
 
 pub fn store_password(username: &str, password: &str) -> anyhow::Result<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, username)
-        .context("open macOS Keychain entry")?;
+    let entry =
+        keyring::Entry::new(KEYRING_SERVICE, username).context("open macOS Keychain entry")?;
     entry
         .set_password(password)
         .context("save password to macOS Keychain")?;
@@ -108,8 +108,8 @@ pub fn store_password(username: &str, password: &str) -> anyhow::Result<()> {
 }
 
 pub fn load_password(username: &str) -> anyhow::Result<Option<String>> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, username)
-        .context("open macOS Keychain entry")?;
+    let entry =
+        keyring::Entry::new(KEYRING_SERVICE, username).context("open macOS Keychain entry")?;
     match entry.get_password() {
         Ok(pw) => Ok(Some(pw)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -118,8 +118,8 @@ pub fn load_password(username: &str) -> anyhow::Result<Option<String>> {
 }
 
 pub fn delete_password(username: &str) -> anyhow::Result<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, username)
-        .context("open macOS Keychain entry")?;
+    let entry =
+        keyring::Entry::new(KEYRING_SERVICE, username).context("open macOS Keychain entry")?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(anyhow::anyhow!("delete password from macOS Keychain: {e}")),
@@ -233,7 +233,10 @@ impl AuthManager {
         rand_code: &str,
     ) -> anyhow::Result<()> {
         let trimmed = username.trim();
-        anyhow::ensure!(!trimmed.is_empty() && !password.is_empty(), "empty credentials");
+        anyhow::ensure!(
+            !trimmed.is_empty() && !password.is_empty(),
+            "empty credentials"
+        );
 
         // 1. Prime IAAA session cookie.
         let oauth_url = Url::parse_with_params(
@@ -276,10 +279,10 @@ impl AuthManager {
             ("userName", trimmed.to_string()),
             ("password", encrypted),
         ];
-        if let Some(v) = key_dto.version {
-            if !v.is_empty() {
-                fields.push(("keyVersion", v));
-            }
+        if let Some(v) = key_dto.version
+            && !v.is_empty()
+        {
+            fields.push(("keyVersion", v));
         }
         fields.extend([
             ("randCode", rand_code.to_string()),
@@ -310,7 +313,10 @@ impl AuthManager {
             token: Option<String>,
             errors: Option<IaaaErrorDto>,
         }
-        let login_dto: LoginDto = login_res.json().await.context("decode IAAA login response")?;
+        let login_dto: LoginDto = login_res
+            .json()
+            .await
+            .context("decode IAAA login response")?;
         let token = match (login_dto.success, login_dto.token) {
             (true, Some(tok)) if !tok.is_empty() => tok,
             _ => {
@@ -351,16 +357,16 @@ impl AuthManager {
         let mut state = self.reauth_lock.lock().await;
         let now = Instant::now();
 
-        if let Some(last) = state.last_success {
-            if now.duration_since(last) < Duration::from_secs(15) {
-                return Ok(());
-            }
+        if let Some(last) = state.last_success
+            && now.duration_since(last) < Duration::from_secs(15)
+        {
+            return Ok(());
         }
-        if let Some(until) = state.blocked_until {
-            if now < until {
-                let rem = until.duration_since(now).as_secs();
-                anyhow::bail!("re-authentication cooling down ({rem}s remaining)");
-            }
+        if let Some(until) = state.blocked_until
+            && now < until
+        {
+            let rem = until.duration_since(now).as_secs();
+            anyhow::bail!("re-authentication cooling down ({rem}s remaining)");
         }
 
         let Some(username) = self.username() else {
@@ -432,7 +438,10 @@ impl AuthManager {
                 .to_string(),
             Some("E02") => self
                 .i18n
-                .t("Account is not activated on IAAA.", "账号尚未在 IAAA 激活。")
+                .t(
+                    "Account is not activated on IAAA.",
+                    "账号尚未在 IAAA 激活。",
+                )
                 .to_string(),
             Some("E03") => self
                 .i18n
@@ -455,9 +464,11 @@ impl AuthManager {
                     "需要手机令牌验证码或验证码错误，请使用 --otp-code。",
                 )
                 .to_string(),
-            _ => msg
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| self.i18n.t("IAAA login failed.", "IAAA 登录失败。").to_string()),
+            _ => msg.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
+                self.i18n
+                    .t("IAAA login failed.", "IAAA 登录失败。")
+                    .to_string()
+            }),
         };
         AuthError {
             code,

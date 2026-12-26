@@ -109,10 +109,10 @@ impl CourseContent {
     pub fn all_files(&self) -> Vec<ContentFile> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if let Some(f) = &self.file {
-            if seen.insert(f.url.clone()) {
-                out.push(f.clone());
-            }
+        if let Some(f) = &self.file
+            && seen.insert(f.url.clone())
+        {
+            out.push(f.clone());
         }
         for att in &self.attachments {
             if seen.insert(att.url.clone()) {
@@ -196,9 +196,10 @@ impl GradeItem {
     }
 
     pub fn is_pending(&self) -> bool {
-        self.status
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("NeedsGrading") || s.eq_ignore_ascii_case("NeedsGradingMultipleAttempts"))
+        self.status.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("NeedsGrading")
+                || s.eq_ignore_ascii_case("NeedsGradingMultipleAttempts")
+        })
     }
 
     pub fn is_exempt(&self) -> bool {
@@ -327,12 +328,12 @@ fn truncate_utf8_preserving_ext(name: &str, max_bytes: usize) -> String {
     if name.len() <= max_bytes {
         return name.to_string();
     }
-    if let Some((stem, ext)) = split_ext(name) {
-        if ext.len() + 2 < max_bytes {
-            let budget = max_bytes - ext.len() - 1;
-            let cut = floor_char_boundary(stem, budget);
-            return format!("{}.{ext}", &stem[..cut]);
-        }
+    if let Some((stem, ext)) = split_ext(name)
+        && ext.len() + 2 < max_bytes
+    {
+        let budget = max_bytes - ext.len() - 1;
+        let cut = floor_char_boundary(stem, budget);
+        return format!("{}.{ext}", &stem[..cut]);
     }
     let cut = floor_char_boundary(name, max_bytes);
     name[..cut].to_string()
@@ -376,10 +377,8 @@ pub fn deduplicate_name(base: String, is_file: bool, used: &mut HashMap<String, 
         return base;
     }
     let n = *count;
-    if is_file {
-        if let Some((stem, ext)) = split_ext(&base) {
-            return format!("{stem} ({n}).{ext}");
-        }
+    if is_file && let Some((stem, ext)) = split_ext(&base) {
+        return format!("{stem} ({n}).{ext}");
     }
     format!("{base} ({n})")
 }
@@ -410,19 +409,16 @@ mod tests {
         assert_eq!(sanitize_filename(".."), "_");
 
         let mut used = HashMap::new();
-        assert_eq!(deduplicate_name("lec.pdf".into(), true, &mut used), "lec.pdf");
+        assert_eq!(
+            deduplicate_name("lec.pdf".into(), true, &mut used),
+            "lec.pdf"
+        );
         assert_eq!(
             deduplicate_name("lec.pdf".into(), true, &mut used),
             "lec (2).pdf"
         );
-        assert_eq!(
-            deduplicate_name("HW1".into(), false, &mut used),
-            "HW1"
-        );
-        assert_eq!(
-            deduplicate_name("HW1".into(), false, &mut used),
-            "HW1 (2)"
-        );
+        assert_eq!(deduplicate_name("HW1".into(), false, &mut used), "HW1");
+        assert_eq!(deduplicate_name("HW1".into(), false, &mut used), "HW1 (2)");
     }
 
     #[test]

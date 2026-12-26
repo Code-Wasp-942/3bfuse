@@ -111,10 +111,10 @@ impl Config {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("read config {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
-            .with_context(|| format!("parse config {}", path.display()))?;
+        let raw =
+            fs::read_to_string(&path).with_context(|| format!("read config {}", path.display()))?;
+        let cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("parse config {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -127,7 +127,11 @@ impl Config {
         Ok(())
     }
 
-    pub fn effective_mount_point(&self, cli_override: Option<PathBuf>, paths: &AppPaths) -> PathBuf {
+    pub fn effective_mount_point(
+        &self,
+        cli_override: Option<PathBuf>,
+        paths: &AppPaths,
+    ) -> PathBuf {
         let raw = cli_override
             .or_else(|| self.mount_point.clone())
             .unwrap_or_else(|| paths.default_mount_point());
@@ -144,10 +148,10 @@ pub fn expand_tilde(path: PathBuf) -> PathBuf {
             .map(|u| u.home_dir().to_path_buf())
             .unwrap_or(path);
     }
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(user_dirs) = UserDirs::new() {
-            return user_dirs.home_dir().join(rest);
-        }
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Some(user_dirs) = UserDirs::new()
+    {
+        return user_dirs.home_dir().join(rest);
     }
     path
 }

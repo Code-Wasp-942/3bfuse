@@ -1,5 +1,7 @@
 use crate::i18n::I18n;
-use crate::models::{Announcement, AssignmentAttempt, Course, CourseContent, CourseGrade, GradeItem};
+use crate::models::{
+    Announcement, AssignmentAttempt, Course, CourseContent, CourseGrade, GradeItem,
+};
 use chrono::{DateTime, Local, Utc};
 use scraper::{ElementRef, Html, Node};
 
@@ -25,7 +27,12 @@ pub fn html_to_markdown(html: &str) -> String {
     normalize_blank_lines(&out)
 }
 
-fn render_children(parent: ElementRef<'_>, out: &mut String, list_depth: usize, ol_index: Option<&mut usize>) {
+fn render_children(
+    parent: ElementRef<'_>,
+    out: &mut String,
+    list_depth: usize,
+    ol_index: Option<&mut usize>,
+) {
     let mut ol_counter = ol_index;
     for child in parent.children() {
         match child.value() {
@@ -181,7 +188,10 @@ fn render_children(parent: ElementRef<'_>, out: &mut String, list_depth: usize, 
                         let cells: Vec<String> = el_ref
                             .child_elements()
                             .filter(|c| {
-                                matches!(c.value().name().to_ascii_lowercase().as_str(), "td" | "th")
+                                matches!(
+                                    c.value().name().to_ascii_lowercase().as_str(),
+                                    "td" | "th"
+                                )
                             })
                             .map(|c| {
                                 let mut cell = String::new();
@@ -307,7 +317,10 @@ pub fn render_assignment_info(
 ) -> String {
     let mut out = format!("# {}\n\n", item.title.trim());
 
-    if let Some(due) = item.due_date.or_else(|| grade.and_then(|g| g.column.due_date)) {
+    if let Some(due) = item
+        .due_date
+        .or_else(|| grade.and_then(|g| g.column.due_date))
+    {
         out.push_str(&format!(
             "- **{}**: {}\n",
             i18n.lbl_due_date(),
@@ -390,14 +403,14 @@ pub fn render_announcement(ann: &Announcement, i18n: I18n) -> String {
         i18n.lbl_published(),
         format_local_time(ann.created)
     ));
-    if let Some(modified) = ann.modified {
-        if modified != ann.created {
-            out.push_str(&format!(
-                "- **{}**: {}\n",
-                i18n.lbl_modified(),
-                format_local_time(modified)
-            ));
-        }
+    if let Some(modified) = ann.modified
+        && modified != ann.created
+    {
+        out.push_str(&format!(
+            "- **{}**: {}\n",
+            i18n.lbl_modified(),
+            format_local_time(modified)
+        ));
     }
     let body = html_to_markdown(&ann.body_html);
     if !body.is_empty() {
@@ -410,15 +423,15 @@ pub fn render_announcement(ann: &Announcement, i18n: I18n) -> String {
 pub fn render_grades(course: &Course, grades: &CourseGrade, i18n: I18n) -> String {
     let mut out = format!("# {} — {}\n\n", course.title, i18n.lbl_grades_title());
 
-    if let Some(total) = &grades.total {
-        if let Some(s) = format_grade_score(total) {
-            out.push_str(&format!("- **{}**: {}\n", i18n.lbl_total(), s));
-        }
+    if let Some(total) = &grades.total
+        && let Some(s) = format_grade_score(total)
+    {
+        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_total(), s));
     }
-    if let Some(wt) = &grades.weighted_total {
-        if let Some(s) = format_grade_score(wt) {
-            out.push_str(&format!("- **{}**: {}\n", i18n.lbl_weighted_total(), s));
-        }
+    if let Some(wt) = &grades.weighted_total
+        && let Some(s) = format_grade_score(wt)
+    {
+        out.push_str(&format!("- **{}**: {}\n", i18n.lbl_weighted_total(), s));
     }
     if !out.ends_with("\n\n") {
         out.push('\n');
