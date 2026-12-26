@@ -6,8 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 pub const AGENT_LABEL: &str = "com.3bfuse.mount";
 
+#[cfg(target_os = "linux")]
+pub const SERVICE_NAME: &str = "3bfuse.service";
+
+#[cfg(target_os = "macos")]
 pub fn plist_path() -> anyhow::Result<PathBuf> {
     let user_dirs = UserDirs::new().context("resolve home directory")?;
     Ok(user_dirs
@@ -16,6 +21,16 @@ pub fn plist_path() -> anyhow::Result<PathBuf> {
         .join(format!("{AGENT_LABEL}.plist")))
 }
 
+#[cfg(target_os = "linux")]
+pub fn systemd_unit_path() -> anyhow::Result<PathBuf> {
+    let user_dirs = UserDirs::new().context("resolve home directory")?;
+    Ok(user_dirs
+        .home_dir()
+        .join(".config/systemd/user")
+        .join(SERVICE_NAME))
+}
+
+#[cfg(target_os = "macos")]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -24,13 +39,12 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-pub fn render_plist(
+fn mount_args(
     exe: &Path,
     mount_point: &Path,
     lang: LangSetting,
     ascii_paths: bool,
-    log_path: &Path,
-) -> String {
+) -> Vec<String> {
     let mut args = vec![exe.display().to_string()];
     match lang {
         LangSetting::En => {
@@ -48,7 +62,18 @@ pub fn render_plist(
     }
     args.push("mount".to_string());
     args.push(mount_point.display().to_string());
+    args
+}
 
+#[cfg(target_os = "macos")]
+pub fn render_plist(
+    exe: &Path,
+    mount_point: &Path,
+    lang: LangSetting,
+    ascii_paths: bool,
+    log_path: &Path,
+) -> String {
+    let args = mount_args(exe, mount_point, lang, ascii_paths);
     let args_xml: String = args
         .iter()
         .map(|a| format!("        <string>{}</string>\n", xml_escape(a)))
@@ -88,6 +113,42 @@ pub fn render_plist(
     )
 }
 
+#[cfg(target_os = "linux")]
+fn render_systemd_unit(
+    exe: &Path,
+    mount_point: &Path,
+    lang: LangSetting,
+    ascii_paths: bool,
+) -> String {
+    let exec_start = mount_args(exe, mount_point, lang, ascii_paths)
+        .into_iter()
+        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let exec_stop = format!(
+        "\"{}\" unmount \"{}\"",
+        exe.display(),
+        mount_point.display()
+    );
+    format!(
+        r#"[Unit]
+Description=PKU Blackboard FUSE Mount (3bfuse)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exec_start}
+ExecStop={exec_stop}
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"#
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub fn install(
     paths: &AppPaths,
     mount_point: &Path,
@@ -138,6 +199,52 @@ pub fn install(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn install(
+    paths: &AppPaths,
+    mount_point: &Path,
+    lang: LangSetting,
+    ascii_paths: bool,
+    i18n: I18n,
+) -> anyhow::Result<()> {
+    paths.ensure_dirs()?;
+    let exe = std::env::current_exe().context("locate current 3bfuse executable")?;
+    let unit = systemd_unit_path()?;
+    if let Some(parent) = unit.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let content = render_systemd_unit(&exe, mount_point, lang, ascii_paths);
+    fs::write(&unit, content).with_context(|| format!("write systemd unit {}", unit.display()))?;
+
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    let status = Command::new("systemctl")
+        .args(["--user", "enable", "--now", SERVICE_NAME])
+        .status()
+        .context("run systemctl --user enable --now")?;
+    anyhow::ensure!(status.success(), "systemctl enable failed (exit {status})");
+
+    println!(
+        "{}: {}",
+        i18n.t("Installed systemd user service", "已安装 systemd 用户服务"),
+        unit.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn install(
+    _paths: &AppPaths,
+    _mount_point: &Path,
+    _lang: LangSetting,
+    _ascii_paths: bool,
+    _i18n: I18n,
+) -> anyhow::Result<()> {
+    anyhow::bail!("background login agent is only supported on macOS and Linux");
+}
+
+#[cfg(target_os = "macos")]
 pub fn uninstall(i18n: I18n) -> anyhow::Result<()> {
     let plist = plist_path()?;
     let uid = unsafe { libc::geteuid() };
@@ -164,6 +271,40 @@ pub fn uninstall(i18n: I18n) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn uninstall(i18n: I18n) -> anyhow::Result<()> {
+    let unit = systemd_unit_path()?;
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", SERVICE_NAME])
+        .output();
+    if unit.exists() {
+        fs::remove_file(&unit)?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output();
+        println!(
+            "{}: {}",
+            i18n.t("Removed systemd user service", "已移除 systemd 用户服务"),
+            unit.display()
+        );
+    } else {
+        println!(
+            "{}",
+            i18n.t(
+                "systemd user service is not installed.",
+                "systemd 用户服务尚未安装。"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn uninstall(_i18n: I18n) -> anyhow::Result<()> {
+    anyhow::bail!("background login agent is only supported on macOS and Linux");
+}
+
+#[cfg(target_os = "macos")]
 pub fn status(i18n: I18n) -> anyhow::Result<()> {
     let plist = plist_path()?;
     if !plist.exists() {
@@ -190,4 +331,35 @@ pub fn status(i18n: I18n) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn status(i18n: I18n) -> anyhow::Result<()> {
+    let unit = systemd_unit_path()?;
+    if !unit.exists() {
+        println!(
+            "{}",
+            i18n.t(
+                "systemd user service: not installed",
+                "systemd 用户服务：未安装"
+            )
+        );
+        return Ok(());
+    }
+    let out = Command::new("systemctl")
+        .args(["--user", "is-active", SERVICE_NAME])
+        .output()?;
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    println!(
+        "{}: {} ({})",
+        i18n.t("systemd user service", "systemd 用户服务"),
+        if state.is_empty() { "inactive" } else { &state },
+        unit.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn status(_i18n: I18n) -> anyhow::Result<()> {
+    anyhow::bail!("background login agent is only supported on macOS and Linux");
 }

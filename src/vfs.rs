@@ -40,20 +40,39 @@ pub struct FsAttr {
 }
 
 impl FsAttr {
-    pub fn unix_mode(&self) -> u32 {
-        let ftype = match self.kind {
-            FsFileType::Directory => libc::S_IFDIR as u32,
-            FsFileType::RegularFile => libc::S_IFREG as u32,
-            FsFileType::Symlink => libc::S_IFLNK as u32,
+    pub fn to_fuser_attr(self) -> fuser::FileAttr {
+        let kind = match self.kind {
+            FsFileType::Directory => fuser::FileType::Directory,
+            FsFileType::RegularFile => fuser::FileType::RegularFile,
+            FsFileType::Symlink => fuser::FileType::Symlink,
         };
-        ftype | (self.perm as u32)
+        fuser::FileAttr {
+            ino: fuser::INodeNo(self.ino),
+            size: self.size,
+            blocks: self.size.div_ceil(512),
+            atime: self.mtime,
+            mtime: self.mtime,
+            ctime: self.mtime,
+            crtime: self.mtime,
+            kind,
+            perm: self.perm,
+            nlink: self.nlink,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
     }
+}
 
-    pub fn mtime_secs(&self) -> i64 {
-        self.mtime
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+impl FsFileType {
+    pub fn to_fuser(self) -> fuser::FileType {
+        match self {
+            Self::Directory => fuser::FileType::Directory,
+            Self::RegularFile => fuser::FileType::RegularFile,
+            Self::Symlink => fuser::FileType::Symlink,
+        }
     }
 }
 
@@ -443,6 +462,17 @@ impl Vfs {
             _ => {}
         }
         self.get_node(ino).map(|n| n.to_attr(self.uid, self.gid))
+    }
+
+    pub async fn lookup(&self, parent: u64, name: &str) -> anyhow::Result<Option<FsAttr>> {
+        if is_ignored_macos_name(name) {
+            return Ok(None);
+        }
+        let children = self.list_dir(parent).await?;
+        let Some(child) = children.into_iter().find(|c| c.name == name) else {
+            return Ok(None);
+        };
+        Ok(self.getattr(child.ino).await)
     }
 
     /// Resolve a FUSE path (e.g. `/Terms/2026-2027-1/Course/Grades.md`) to its inode.

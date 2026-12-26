@@ -504,30 +504,27 @@ async fn cmd_unmount(paths: &AppPaths, mount_point: &PathBuf, i18n: I18n) -> any
         }
     }
 
-    let status = Command::new("/sbin/umount").arg(mount_point).status();
-    if let Ok(st) = status {
-        if st.success() {
-            println!(
-                "{} {}",
-                i18n.t("Unmounted", "已卸载"),
-                mount_point.display()
-            );
-            return Ok(());
-        }
-    }
+    #[cfg(target_os = "macos")]
+    let unmount_cmds: &[(&str, &[&str])] = &[("/sbin/umount", &[]), ("diskutil", &["unmount"])];
+    #[cfg(target_os = "linux")]
+    let unmount_cmds: &[(&str, &[&str])] = &[
+        ("fusermount3", &["-u"]),
+        ("fusermount", &["-u"]),
+        ("umount", &[]),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let unmount_cmds: &[(&str, &[&str])] = &[("umount", &[])];
 
-    let status2 = Command::new("diskutil")
-        .args(["unmount"])
-        .arg(mount_point)
-        .status();
-    if let Ok(st) = status2 {
-        if st.success() {
-            println!(
-                "{} {}",
-                i18n.t("Unmounted", "已卸载"),
-                mount_point.display()
-            );
-            return Ok(());
+    for (prog, args) in unmount_cmds {
+        if let Ok(st) = Command::new(prog).args(*args).arg(mount_point).status() {
+            if st.success() {
+                println!(
+                    "{} {}",
+                    i18n.t("Unmounted", "已卸载"),
+                    mount_point.display()
+                );
+                return Ok(());
+            }
         }
     }
 

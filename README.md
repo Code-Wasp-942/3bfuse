@@ -1,6 +1,6 @@
 # 3bfuse
 
-Mount Peking University Blackboard (`course.pku.edu.cn`) as a clean, read-only **macFUSE** filesystem on macOS.
+Mount Peking University Blackboard (`course.pku.edu.cn`) as a clean, read-only **FUSE** filesystem on macOS (macFUSE 5.5.0+ FSKit) and Linux (`fuse3`).
 
 ## Features
 
@@ -10,8 +10,9 @@ Mount Peking University Blackboard (`course.pku.edu.cn`) as a clean, read-only *
   - `Assignments/` curated per-assignment folders (`INFO.md`, `Attachments/`, `Submissions/`), linked from `Contents/` via relative symlinks
   - `Announcements/` dated Markdown files (`YYYY-MM-DD_<Title>.md`)
   - `Grades.md` Markdown gradebook summary
-- **Finder & CLI friendly**:
-  - Strictly read-only (`noappledouble`, `noapplexattr`) with instant filtering of `.DS_Store`, `._*`, and Spotlight probes
+- **Pure Rust & Cross-Platform (macOS + Linux)**:
+  - Uses pure-Rust `fuser 0.23` (`AsyncFilesystem`): native **FSKit** (`MFMount.framework`) on macOS (macFUSE 5.5.0+), and `/dev/fuse` + `fusermount3` on Linux — no C shim or `libfuse` headers required
+  - Strictly read-only (`noappledouble`, `noapplexattr` on macOS) with instant filtering of `.DS_Store`, `._*`, and Spotlight probes
   - Batched lazy `HEAD` requests cached in SQLite so Finder and Quick Look see accurate file sizes before opening
   - Single-flight download-on-open into a bounded LRU disk cache (default 2 GiB)
   - Tiered metadata TTL (15 min for current term, 24h for past terms) + manual `3bfuse refresh [path]`
@@ -19,11 +20,12 @@ Mount Peking University Blackboard (`course.pku.edu.cn`) as a clean, read-only *
   - Auto-detects system locale, overridable via `--lang en|zh` or `config.toml`
   - Optional `--ascii-paths` to localize CLI/Markdown while keeping mounted folder & file names in English
 - **Standalone authentication**:
-  - Direct PKU IAAA RSA login with macOS Keychain password storage, `0600` persisted session cookies, OTP/CAPTCHA support, and rate-limit-aware single-flight re-authentication
+  - Direct PKU IAAA RSA login with OS keyring storage (macOS Keychain / Linux secret service), `0600` persisted session cookies, OTP/CAPTCHA support, and rate-limit-aware single-flight re-authentication
 
 ## Requirements
 
-- macOS with [macFUSE](https://macfuse.github.io/) 5.x (`libfuse3`) installed and its File System Extension enabled in **System Settings → General → Login Items & Extensions** (or the legacy kernel extension loaded)
+- **macOS**: [macFUSE](https://macfuse.github.io/) **5.5.0+** with the **macFUSE** File System Extension enabled in **System Settings → General → Login Items & Extensions → File System Extensions**
+- **Linux**: `fuse3` (`fusermount3`) and OpenSSL / CA certificates
 - Rust toolchain (Edition 2024)
 
 ## Build
