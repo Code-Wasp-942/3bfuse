@@ -1,0 +1,59 @@
+[package]
+name = "bb3fuse"
+version = "0.1.0"
+edition = "2024"
+description = "Mount Peking University Blackboard (course.pku.edu.cn) as a read-only macFUSE filesystem"
+license = "MIT"
+
+[[bin]]
+name = "3bfuse"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+cookie_store = "0.22"
+directories = "6.0"
+env_logger = "0.11"
+futures-util = "0.3"
+html-escape = "0.2"
+keyring = { version = "3.6", features = ["apple-native"] }
+libc = "0.2"
+log = "0.4"
+parking_lot = "0.12"
+percent-encoding = "2.3"
+pkcs8 = { version = "0.10", features = ["pem"] }
+rand = "0.9"
+regex = "1.11"
+reqwest = { version = "0.13", default-features = false, features = [
+    "charset",
+    "cookies",
+    "form",
+    "gzip",
+    "http2",
+    "json",
+    "native-tls",
+    "query",
+    "stream",
+    "system-proxy",
+] }
+rsa = { version = "0.9", features = ["pem"] }
+rpassword = "7.3"
+rusqlite = { version = "0.34", features = ["bundled"] }
+scraper = "0.23"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.44", features = ["full"] }
+toml = "0.8"
+url = "2.5"
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"
+
+[profile.release]
+lto = true
+codegen-units = 1
